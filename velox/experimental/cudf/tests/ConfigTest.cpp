@@ -37,6 +37,7 @@ TEST(ConfigTest, cudfConfig) {
       {CudfConfig::kCudfDebugEnabled, "true"},
       {CudfConfig::kCudfMemoryResource, "arena"},
       {CudfConfig::kCudfMemoryPercent, "25"},
+      {CudfConfig::kCudfManagedOverflowMaxBytes, "8589934592"},
       {CudfConfig::kCudfFunctionNamePrefix, "presto"},
       {CudfConfig::kCudfStreamingGroupbyEnabled, "true"},
       {CudfConfig::kCudfStreamingGroupbyCapacityMultiplier, "3.5"},
@@ -56,6 +57,7 @@ TEST(ConfigTest, cudfConfig) {
   ASSERT_EQ(config.debugEnabled, true);
   ASSERT_EQ(config.memoryResource, "arena");
   ASSERT_EQ(config.memoryPercent, 25);
+  EXPECT_EQ(config.managedOverflowMaxBytes, 8ULL << 30);
   ASSERT_EQ(config.functionNamePrefix, "presto");
   ASSERT_EQ(config.streamingGroupbyEnabled, true);
   ASSERT_EQ(config.streamingGroupbyCapacityMultiplier, 3.5);
@@ -72,6 +74,13 @@ TEST(ConfigTest, rejectsInvalidDynamicFilterLimit) {
             {{CudfConfig::kCudfDynamicFilterMaxDistinctKeys, invalid}}),
         "cudf.dynamic_filter_max_distinct_keys must be a non-negative integer");
   }
+}
+
+TEST(ConfigTest, rejectsInvalidManagedOverflowCap) {
+  CudfConfig config;
+  VELOX_ASSERT_USER_THROW(
+      config.initialize({{CudfConfig::kCudfManagedOverflowMaxBytes, "-1"}}),
+      "cudf.managed_overflow_max_bytes must be a non-negative byte count");
 }
 
 TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {
