@@ -31,6 +31,8 @@ struct CudfConfig {
   static constexpr const char* kCudfDebugEnabled{"cudf.debug_enabled"};
   static constexpr const char* kCudfMemoryResource{"cudf.memory_resource"};
   static constexpr const char* kCudfMemoryPercent{"cudf.memory_percent"};
+  static constexpr const char* kCudfManagedOverflowMaxBytes{
+      "cudf.managed_overflow_max_bytes"};
   static constexpr const char* kCudfFunctionNamePrefix{
       "cudf.function_name_prefix"};
   static constexpr const char* kCudfAstExpressionEnabled{
@@ -148,12 +150,15 @@ struct CudfConfig {
   std::string exchangeCompression{"none"};
 
   /// Memory resource for cuDF.
-  /// Possible values are (cuda, pool, async, arena, managed, managed_pool).
+  /// Includes opt-in "tiered" device allocation with bounded managed fallback.
   std::string memoryResource{"async"};
 
   /// The initial percent of GPU memory to allocate for pool or arena memory
-  /// resources.
+  /// resources; for tiered, the device tier cap as a percent of total memory.
   int32_t memoryPercent{50};
+
+  /// Maximum outstanding managed allocation bytes per worker in tiered mode.
+  uint64_t managedOverflowMaxBytes{0};
 
   /// Memory resource for output vectors. When set to a value different from
   /// memoryResource, a separate MR is created for output allocations.
