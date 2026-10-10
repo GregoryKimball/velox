@@ -26,30 +26,31 @@
 
 namespace facebook::velox::ucx_exchange {
 
-/// Struct that bundles a packed_table with the CUDA stream that was used
-/// to allocate its memory. This allows the receiver to reuse the same stream
-/// for subsequent operations on the data.
+/// Struct that bundles received packed columns with the CUDA stream that was
+/// used to allocate their memory. This allows the receiver to reuse the same
+/// stream for subsequent operations on the data. The columns stay as they were
+/// received, possibly compressed, until UcxExchange restores them.
 struct PackedTableWithStream {
-  std::unique_ptr<cudf::packed_table> packedTable;
+  std::unique_ptr<cudf::packed_columns> packedColumns;
   cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
 
-  /// Logical rows in 'packedTable', as reported by the producer. Authoritative:
-  /// cudf::table_view::num_rows() derives the count from the columns and so
-  /// returns 0 for a table with none, which is what an exchange fragment with
-  /// an empty output layout sends. 32-bit because a cuDF table cannot hold more
-  /// rows than a cudf::size_type can index.
+  /// Logical rows in 'packedColumns', as reported by the producer.
+  /// Authoritative: cudf::table_view::num_rows() derives the count from the
+  /// columns and so returns 0 for a table with none, which is what an exchange
+  /// fragment with an empty output layout sends. 32-bit because a cuDF table
+  /// cannot hold more rows than a cudf::size_type can index.
   vector_size_t numRows{0};
 
   PackedTableWithStream() = default;
   PackedTableWithStream(
-      std::unique_ptr<cudf::packed_table>&& table,
+      std::unique_ptr<cudf::packed_columns>&& packed,
       cuda::stream_ref s,
       vector_size_t numRows)
-      : packedTable(std::move(table)), stream(s), numRows(numRows) {}
+      : packedColumns(std::move(packed)), stream(s), numRows(numRows) {}
 
-  /// Returns the size of the GPU data buffer, or 0 if packedTable is null.
+  /// Returns the size of the GPU data buffer, or 0 if packedColumns is null.
   size_t gpuDataSize() const {
-    return packedTable ? packedTable->data.gpu_data->size() : 0;
+    return packedColumns ? packedColumns->gpu_data->size() : 0;
   }
 };
 
@@ -101,7 +102,8 @@ class UcxExchangeQueue {
   /// data arrives. If no more data is expected, sets 'atEnd' to true. Returns
   /// one PackedTableWithStream if data is available.
   /// It's possible that the same consumer is already waiting for data. In this
-  /// case, a stalePromise is returned which needs to be cleaned up.
+  /// case, a stalePromise is returned which needs to be cleaned up. A null
+  /// 'future' does not wait and registers no promise.
   PackedTableWithStreamPtr dequeueLocked(
       int consumerId,
       bool* atEnd,

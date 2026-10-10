@@ -18,8 +18,13 @@
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
+#include "velox/experimental/ucx-exchange/ExchangeCompression.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeClient.h"
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
+
+#include <cuda/stream>
+
+#include <optional>
 
 namespace facebook::velox::ucx_exchange {
 
@@ -73,6 +78,17 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
   // Converts the cudf packed table into a CudfVector.
   RowVectorPtr getOutputFromPackedTable();
 
+  // A received table, restored, with what getOutput() needs to hand it on.
+  struct RestoredData {
+    RestoredTable table;
+    cuda::stream_ref stream;
+    vector_size_t numRows;
+    uint64_t receivedBytes;
+  };
+
+  // Restores 'data' on the stream it was received on.
+  RestoredData restore(PackedTableWithStreamPtr data);
+
   // Fetches runtime stats from ExchangeClient and replaces these in this
   // operator's stats.
   void recordExchangeClientStats();
@@ -82,6 +98,9 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
   std::shared_ptr<UcxExchangeClient> exchangeClient_;
 
   const uint64_t preferredOutputBatchBytes_;
+
+  // Exchange compression mode of the query, which restores received data.
+  const ExchangeCompression compression_;
 
   // True if this operator takes splits from the Task, records split and
   // exchange client stats, and reports the splits finished. When running with
@@ -108,6 +127,11 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
 
   // Data returned from exchangeClient_->next().
   PackedTableWithStreamPtr currentData_;
+
+  // The next table, taken from the queue and restored by getOutput() before it
+  // handed on the previous one, so that its decoding overlaps that table's
+  // processing. At most one per operator, which bounds the decoded data held.
+  std::optional<RestoredData> next_;
 
   // Reusable result vector.
   RowVectorPtr result_;
