@@ -116,6 +116,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
 
   std::unordered_map<std::string, RuntimeMetric> getRuntimeStats() override;
 
+  /// Releases the reads of the current split.
+  void cancel() override;
+
  protected:
   // Indicates the component that turns the partition keys of a split into
   // columns.
