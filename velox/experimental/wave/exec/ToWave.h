@@ -1744,6 +1744,10 @@ class CompileState {
 
 void registerWaveFunctions();
 
+/// Registers the aggregates that are generated as an update of an accumulator,
+/// e.g. sum.
+void registerSimpleAggregates();
+
 /// True if input 'inputIdx' of a call with the lambda arguments 'lambdas' is
 /// an argument that the function takes with its null flag, see
 /// FunctionMetadata::nullableArguments.

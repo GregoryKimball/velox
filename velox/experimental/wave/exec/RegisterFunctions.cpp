@@ -150,6 +150,7 @@ const std::string& integerModText() {
 }
 
 void registerWaveFunctions() {
+  registerSimpleAggregates();
   const FunctionMetadata withStatus(true, true);
   registerBinary(
       "plus", integralTypes(), withStatus, checkedText("plus", "addOverflows"));

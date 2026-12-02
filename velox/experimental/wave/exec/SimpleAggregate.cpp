@@ -211,10 +211,9 @@ class SimpleAggregate : public AggregateGenerator {
   std::string binaryFunc_;
 };
 
-namespace {
-bool temp = aggregateRegistry().registerGenerator(
-    aggregate::kSum,
-    std::make_unique<SimpleAggregate>("plus"));
+void registerSimpleAggregates() {
+  aggregateRegistry().registerGenerator(
+      aggregate::kSum, std::make_unique<SimpleAggregate>("plus"));
 }
 
 } // namespace facebook::velox::wave
