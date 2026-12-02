@@ -480,6 +480,10 @@ class AggregateRegistry {
  public:
   const AggregateGenerator* getGenerator(const AggregateUpdate& update);
 
+  bool contains(const std::string& aggregateName) const {
+    return generators_.count(aggregateName) > 0;
+  }
+
   bool registerGenerator(
       std::string aggregateName,
       std::unique_ptr<AggregateGenerator> generator);

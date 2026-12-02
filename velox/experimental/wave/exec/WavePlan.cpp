@@ -56,6 +56,11 @@ DEFINE_int32(
     0,
     "Plan at most this many leading operators of a driver in Wave, e.g. 1 "
     "for the table scan alone. 0 for no limit");
+DEFINE_bool(
+    wave_stop_at_join,
+    false,
+    "End the Wave part of a driver before a hash build or probe, e.g. when "
+    "another engine runs the other side of the join");
 
 namespace facebook::velox::wave {
 
@@ -917,10 +922,16 @@ bool CompileState::tryPlanOperator(
     expand->hits = step->hits;
     expand->indices = newOperand(INTEGER(), "join_rows");
     expand->indices->notNull = true;
-  } else if (name == "Aggregation") {
+  } else if (name == "Aggregation" || name == "PartialAggregation") {
     auto* node = dynamic_cast<const core::AggregationNode*>(
         driverFactory_.planNodes[nodeIndex].get());
     VELOX_CHECK_NOT_NULL(node);
+    for (const auto& agg : node->aggregates()) {
+      if (!aggregateRegistry().contains(agg.call->name()) || agg.mask ||
+          agg.distinct) {
+        return false;
+      }
+    }
     addSegment(BoundaryType::kAggregation, node, nullptr);
     auto step = makeStep<AggregateProbe>();
     auto* state = newState(StateKind::kGroupBy, node->id(), "");
@@ -997,6 +1008,10 @@ bool CompileState::makeSegments(int32_t& operatorIndex) {
   for (; operatorIndex < operators.size(); ++operatorIndex) {
     if (FLAGS_wave_max_operators > 0 &&
         operatorIndex >= FLAGS_wave_max_operators) {
+      break;
+    }
+    const auto& type = operators[operatorIndex]->operatorType();
+    if (FLAGS_wave_stop_at_join && (type == "HashBuild" || type == "HashProbe")) {
       break;
     }
     if (!tryPlanOperator(operators[operatorIndex], nodeIndex, outputType)) {

@@ -225,7 +225,13 @@ void registerWaveCudf() {
         std::lock_guard<std::mutex> l(waveScansMutex);
         waveScans.insert(key);
       }
-      waveAdapted = waveAdapt(factory, driver);
+      // Wave fails rather than declines some operators, e.g. an expression
+      // it cannot generate. cuDF then runs the whole driver.
+      try {
+        waveAdapted = waveAdapt(factory, driver);
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "Wave did not plan " << node->id() << ": " << e.what();
+      }
       if (!waveAdapted) {
         std::lock_guard<std::mutex> l(waveScansMutex);
         waveScans.erase(key);
