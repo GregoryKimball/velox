@@ -493,9 +493,9 @@ CudfNimbleSplitReader::readNextChunk() {
   if (filter != nullptr) {
     nvtx3::scoped_range range{"CudfNimbleSplitReader::filter"};
     auto mask =
-        cudf::compute_column(table->view(), *filter, stream_, get_temp_mr());
+        cudf::compute_column(table->view(), *filter, stream_, tempMrs());
     table = cudf::apply_retention_mask(
-        table->view(), mask->view(), stream_, get_output_mr());
+        table->view(), mask->view(), stream_, withTempMr(get_output_mr()));
   }
   const auto tableRows = table->num_rows();
   return TableChunk{std::move(table), tableRows};

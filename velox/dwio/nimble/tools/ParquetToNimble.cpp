@@ -114,7 +114,9 @@ uint64_t convertFile(const FileTask& task, memory::MemoryPool& rootPool) {
       dwio::common::getReaderFactory(dwio::common::FileFormat::PARQUET)
           ->createReader(
               std::make_unique<dwio::common::BufferedInput>(
-                  readFile, *leafPool),
+                  std::make_shared<dwio::common::ReadFileInputStream>(
+                      readFile),
+                  *leafPool),
               readerOptions);
   const auto rowType = reader->rowType();
 

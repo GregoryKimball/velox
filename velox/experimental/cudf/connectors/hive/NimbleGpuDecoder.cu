@@ -1461,7 +1461,7 @@ class StripeDecode {
         std::move(offsets),
         std::move(chars),
         0,
-        cuda::device_buffer<std::byte>(stream_, mr_, 0, cuda::no_init));
+        cuda::device_buffer<cudf::bitmask_type>(stream_, mr_, 0, cuda::no_init));
   }
 
   std::unique_ptr<cudf::column> alp(
@@ -1609,7 +1609,7 @@ class StripeDecode {
           std::move(offsets),
           rmm::device_buffer(0, stream_, mr_),
           0,
-          cuda::device_buffer<std::byte>(stream_, mr_, 0, cuda::no_init));
+          cuda::device_buffer<cudf::bitmask_type>(stream_, mr_, 0, cuda::no_init));
     }
     const auto* compressedLengths = lengths->view().head<int32_t>();
     rmm::device_uvector<int32_t> codeOffsets(numRows, stream_, mr_);
@@ -1652,7 +1652,7 @@ class StripeDecode {
         std::move(offsets),
         std::move(chars),
         0,
-        cuda::device_buffer<std::byte>(stream_, mr_, 0, cuda::no_init));
+        cuda::device_buffer<cudf::bitmask_type>(stream_, mr_, 0, cuda::no_init));
   }
 
   std::unique_ptr<cudf::column> fixedBitWidth(
@@ -1764,7 +1764,7 @@ class StripeDecode {
       return nullptr;
     }
     auto gathered = cudf::gather(
-        cudf::table_view{{alphabet->view()}},
+        cudf::table_view{std::vector<cudf::column_view>{alphabet->view()}},
         indices->view(),
         cudf::out_of_bounds_policy::DONT_CHECK,
         stream_,
@@ -1795,7 +1795,7 @@ class StripeDecode {
       return nullptr;
     }
     auto repeated = cudf::repeat(
-        cudf::table_view{{values->view()}}, runLengths->view(), stream_, mr_);
+        cudf::table_view{std::vector<cudf::column_view>{values->view()}}, runLengths->view(), stream_, mr_);
     return std::move(repeated->release()[0]);
   }
 
@@ -1834,8 +1834,8 @@ class StripeDecode {
         isOther->mutable_view().head<bool>(),
         numRows);
     auto scattered = cudf::boolean_mask_scatter(
-        cudf::table_view{{otherValues->view()}},
-        cudf::table_view{{common->view()}},
+        cudf::table_view{std::vector<cudf::column_view>{otherValues->view()}},
+        cudf::table_view{std::vector<cudf::column_view>{common->view()}},
         isOther->view(),
         stream_,
         mr_);
@@ -1858,8 +1858,8 @@ class StripeDecode {
       return target;
     }
     auto scattered = cudf::boolean_mask_scatter(
-        cudf::table_view{{nonNulls->view()}},
-        cudf::table_view{{target->view()}},
+        cudf::table_view{std::vector<cudf::column_view>{nonNulls->view()}},
+        cudf::table_view{std::vector<cudf::column_view>{target->view()}},
         present->view(),
         stream_,
         mr_);
@@ -2335,13 +2335,13 @@ std::vector<std::unique_ptr<cudf::column>> NimbleGpuDecoder::decode(
           std::move(offsets[i]),
           std::move(stringChars[i]),
           0,
-          cuda::device_buffer<std::byte>(stream, mr, 0, cuda::no_init));
+          cuda::device_buffer<cudf::bitmask_type>(stream, mr, 0, cuda::no_init));
       if (fastColumns[i].direct) {
         columns[i] = std::move(entries);
         continue;
       }
       auto gathered = cudf::gather(
-          cudf::table_view{{entries->view()}},
+          cudf::table_view{std::vector<cudf::column_view>{entries->view()}},
           indices[i]->view(),
           cudf::out_of_bounds_policy::DONT_CHECK,
           stream,
