@@ -766,6 +766,18 @@ RowVectorPtr WaveDriver::makeResult(
       computed.push_back(resultOrder_[i]);
     }
   }
+  if (deviceResult_ && !last.isSink() && !computed.empty()) {
+    DeviceOutput output;
+    stream.getDeviceOutput(operatorId, computed, output);
+    if (statusNumRows(output.status.data(), output.numBlocks) == 0) {
+      return nullptr;
+    }
+    std::vector<std::optional<Variant>> constants(resultOrder_.size());
+    for (const auto& [index, value] : constantResults_) {
+      constants[index] = value;
+    }
+    return deviceResult_(rowType, output, constants, operatorCtx_->pool());
+  }
   std::vector<VectorPtr> computedChildren(computed.size());
   int32_t numRows = stream.getOutput(
       operatorId, *operatorCtx_->pool(), computed, computedChildren.data());

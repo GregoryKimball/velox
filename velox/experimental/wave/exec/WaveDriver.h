@@ -223,6 +223,21 @@ class WaveDriver : public exec::SourceOperator {
     return operatorCtx_.get();
   }
 
+  /// Makes a batch from output left on device. 'constants' has the value of
+  /// each result column that is constant and a null Variant for the others,
+  /// which are the 'output' columns in order. Must not reference 'output'
+  /// memory after returning.
+  using DeviceResultFn = std::function<RowVectorPtr(
+      const RowTypePtr& type,
+      DeviceOutput& output,
+      const std::vector<std::optional<Variant>>& constants,
+      memory::MemoryPool* pool)>;
+
+  /// Results are made by 'fn' instead of being wrapped as Velox vectors.
+  void setDeviceResult(DeviceResultFn fn) {
+    deviceResult_ = std::move(fn);
+  }
+
  private:
   // True if all output from 'stream' is fetched.
   bool streamAtEnd(WaveStream& stream);
@@ -320,6 +335,8 @@ class WaveDriver : public exec::SourceOperator {
   // Indices in 'resultOrder_' of the result columns that are constants, and
   // their values. These are not computed on device.
   std::vector<std::pair<int32_t, Variant>> constantResults_;
+
+  DeviceResultFn deviceResult_;
 
   /// Owns 'subfields_', 'operands_' and 'states_'
   std::shared_ptr<WaveRuntimeObjects> runtime_;

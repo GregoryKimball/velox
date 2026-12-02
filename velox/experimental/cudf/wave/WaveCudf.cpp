@@ -15,9 +15,15 @@
  */
 
 #include "velox/experimental/cudf/wave/WaveCudf.h"
+#include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
+#include "velox/experimental/cudf/exec/CudfBatchConcat.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
+#include "velox/experimental/cudf/wave/WaveCudfKernels.h"
 
 #include "velox/connectors/common/FileTableHandle.h"
 #include "velox/core/PlanNode.h"
@@ -26,10 +32,25 @@
 #include "velox/experimental/wave/common/Cuda.h"
 #include "velox/experimental/wave/dwio/nimble/NimbleSplitReader.h"
 #include "velox/experimental/wave/exec/ToWave.h"
+#include "velox/experimental/wave/exec/WaveDriver.h"
 #include "velox/experimental/wave/exec/WaveHiveDataSource.h"
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/transform.hpp>
+#include <cudf/utilities/span.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <gflags/gflags.h>
+#include <rmm/device_uvector.hpp>
 
 #include <mutex>
 #include <unordered_set>
+
+DEFINE_bool(
+    wave_device_output,
+    true,
+    "Hand Wave results to cuDF in device memory instead of as host vectors");
 
 namespace facebook::velox::cudf_velox {
 namespace {
@@ -141,7 +162,151 @@ class WaveOutputCopy : public exec::Operator {
   }
 };
 
-// Keeps the Wave operator when cuDF adapts the driver. Its output is a CPU
+// The selected rows of each block of a Wave result, as a row map on device.
+// Columns that are wrapped the same way share one.
+struct WaveRowMap {
+  WaveRowMap(
+      const wave::DeviceOutput& output,
+      const std::vector<int32_t*>& indices,
+      int32_t numRows,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr)
+      : indices(indices),
+        blocks(output.numBlocks),
+        deviceBlocks(output.numBlocks, stream, mr),
+        map(numRows, stream, mr) {
+    int32_t start = 0;
+    for (auto i = 0; i < output.numBlocks; ++i) {
+      blocks[i] = {
+          indices.empty() ? nullptr : indices[i],
+          output.status[i].numRows,
+          start};
+      start += output.status[i].numRows;
+    }
+    const auto error = cudaMemcpyAsync(
+        deviceBlocks.data(),
+        blocks.data(),
+        blocks.size() * sizeof(WaveBlockRows),
+        cudaMemcpyHostToDevice,
+        stream.get());
+    VELOX_CHECK_EQ(error, cudaSuccess, "{}", cudaGetErrorString(error));
+    launchWaveRowMap(
+        deviceBlocks.data(), output.numBlocks, map.data(), stream.get());
+  }
+
+  std::vector<int32_t*> indices;
+  // Host source of 'deviceBlocks'. Kept until the stream is synchronized.
+  std::vector<WaveBlockRows> blocks;
+  rmm::device_uvector<WaveBlockRows> deviceBlocks;
+  rmm::device_uvector<int32_t> map;
+};
+
+// Copies the selected rows of a Wave result into a cuDF table. Wave overwrites
+// its buffers with the next batch, so this waits for the copy.
+RowVectorPtr waveToCudf(
+    const RowTypePtr& type,
+    wave::DeviceOutput& output,
+    const std::vector<std::optional<Variant>>& constants,
+    memory::MemoryPool* pool) {
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto mr = get_output_mr();
+  int32_t numRows = 0;
+  for (auto i = 0; i < output.numBlocks; ++i) {
+    numRows += output.status[i].numRows;
+  }
+  std::vector<std::unique_ptr<WaveRowMap>> rowMaps;
+  auto rowMap = [&](const std::vector<int32_t*>& indices) {
+    for (auto& rowMap : rowMaps) {
+      if (rowMap->indices == indices) {
+        return rowMap->map.data();
+      }
+    }
+    rowMaps.push_back(
+        std::make_unique<WaveRowMap>(output, indices, numRows, stream, mr));
+    return rowMaps.back()->map.data();
+  };
+
+  std::vector<std::unique_ptr<cudf::column>> columns(type->size());
+  int32_t computed = 0;
+  for (auto i = 0; i < type->size(); ++i) {
+    const auto& columnType = type->childAt(i);
+    if (constants[i].has_value()) {
+      auto constant = std::make_shared<RowVector>(
+          pool,
+          ROW({columnType}),
+          nullptr,
+          numRows,
+          std::vector<VectorPtr>{BaseVector::createConstant(
+              columnType, constants[i].value(), numRows, pool)});
+      columns[i] =
+          std::move(with_arrow::toCudfTable(constant, pool, stream, mr)
+                        ->release()[0]);
+      continue;
+    }
+    auto* vector = output.columns[computed].vector;
+    const auto* map = rowMap(output.columns[computed].indices);
+    ++computed;
+    const auto* nulls = vector->nulls();
+    const auto cudfType = veloxToCudfDataType(columnType);
+    if (cudfType.id() == cudf::type_id::STRING) {
+      rmm::device_uvector<WaveStringPair> pairs(numRows, stream, mr);
+      launchWaveStringPairs(
+          vector->values<char>(),
+          nulls,
+          map,
+          numRows,
+          pairs.data(),
+          stream.get());
+      columns[i] = cudf::make_strings_column(
+          cudf::device_span<const WaveStringPair>(pairs.data(), numRows),
+          stream,
+          withTempMr(mr));
+      continue;
+    }
+    VELOX_CHECK(
+        cudf::is_fixed_width(cudfType),
+        "Wave result type not supported on device: {}",
+        columnType->toString());
+    const cudf::column_view values(
+        cudfType, vector->size(), vector->values<char>(), nullptr, 0);
+    const cudf::column_view mapView(
+        cudf::data_type{cudf::type_id::INT32}, numRows, map, nullptr, 0);
+    auto gathered = std::move(
+        cudf::gather(
+            cudf::table_view(std::vector<cudf::column_view>{values}),
+            mapView,
+            cudf::out_of_bounds_policy::DONT_CHECK,
+            stream,
+            withTempMr(mr))
+            ->release()[0]);
+    if (nulls) {
+      rmm::device_uvector<bool> valid(numRows, stream, mr);
+      launchWaveValid(nulls, map, numRows, valid.data(), stream.get());
+      auto [mask, nullCount] = cudf::bools_to_mask(
+          cudf::column_view(
+              cudf::data_type{cudf::type_id::BOOL8},
+              numRows,
+              valid.data(),
+              nullptr,
+              0),
+          stream,
+          withTempMr(mr));
+      gathered->set_null_mask(std::move(*mask), nullCount);
+    }
+    columns[i] = std::move(gathered);
+  }
+  stream.sync();
+  return std::make_shared<CudfVector>(
+      pool,
+      type,
+      numRows,
+      std::make_unique<cudf::table>(std::move(columns)),
+      stream);
+}
+
+// Keeps the Wave operator when cuDF adapts the driver. With
+// --wave_device_output, Wave hands its results to cuDF on device and a
+// CudfBatchConcat merges its small batches. Otherwise its output is a CPU
 // RowVector, which cuDF uploads with CudfFromVelox after a WaveOutputCopy.
 class WaveOperatorAdapter : public OperatorAdapter {
  public:
@@ -163,7 +328,7 @@ class WaveOperatorAdapter : public OperatorAdapter {
   }
 
   bool producesGpuOutput() const override {
-    return false;
+    return FLAGS_wave_device_output;
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
@@ -172,6 +337,22 @@ class WaveOperatorAdapter : public OperatorAdapter {
       exec::DriverCtx* ctx,
       int32_t operatorId) const override {
     std::vector<std::unique_ptr<exec::Operator>> result;
+    if (FLAGS_wave_device_output) {
+      auto* waveDriver = dynamic_cast<const wave::WaveDriver*>(op);
+      VELOX_CHECK_NOT_NULL(waveDriver);
+      // 'op' stays in the driver, so it can be changed.
+      const_cast<wave::WaveDriver*>(waveDriver)->setDeviceResult(waveToCudf);
+      // CudfBatchConcat takes the type of its plan node's input.
+      auto concatNode = std::make_shared<core::LimitNode>(
+          planNode->id(),
+          0,
+          std::numeric_limits<int64_t>::max(),
+          false,
+          planNode);
+      result.push_back(
+          std::make_unique<CudfBatchConcat>(operatorId, ctx, concatNode));
+      return result;
+    }
     result.push_back(
         std::make_unique<WaveOutputCopy>(
             operatorId, ctx, planNode->outputType(), op->planNodeId()));

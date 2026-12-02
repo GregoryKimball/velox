@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_cudf_wave WaveCudf.cpp)
+add_library(velox_cudf_wave WaveCudf.cpp WaveCudfKernels.cu)
 
 target_link_libraries(
   velox_cudf_wave

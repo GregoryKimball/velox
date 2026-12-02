@@ -251,6 +251,22 @@ struct Transfer {
 std::string definesToString(const DefinesMap* map);
 
 class WaveStream;
+
+/// The result of a batch left in device memory. 'status' and the per-block
+/// 'indices' arrays are host copies. The vectors and what the indices point to
+/// are on device and are overwritten by the next batch.
+struct DeviceOutput {
+  struct Column {
+    WaveVector* vector{nullptr};
+    /// Per block, the rows of 'vector' that are selected, or empty if each
+    /// block has its first BlockStatus::numRows rows selected.
+    std::vector<int32_t*> indices;
+  };
+
+  int32_t numBlocks{0};
+  std::vector<BlockStatus> status;
+  std::vector<Column> columns;
+};
 class Program;
 
 /// Represents a device side operator state, like a join/group by hash table or
@@ -878,6 +894,12 @@ class WaveStream {
       memory::MemoryPool& pool,
       folly::Range<const OperandId*> operands,
       VectorPtr* vectors);
+
+  /// Like getOutput() but leaves the data on device.
+  void getDeviceOutput(
+      int32_t operatorId,
+      folly::Range<const OperandId*> operands,
+      DeviceOutput& output);
 
   Executable* operandExecutable(OperandId id) {
     auto it = operandToExecutable_.find(id);

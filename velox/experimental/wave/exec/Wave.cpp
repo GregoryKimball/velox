@@ -1161,6 +1161,40 @@ int32_t WaveStream::getOutput(
   return vectors[0]->size();
 }
 
+void WaveStream::getDeviceOutput(
+    int32_t operatorId,
+    folly::Range<const OperandId*> operands,
+    DeviceOutput& output) {
+  checkExecutables();
+  auto it = launchControl_.find(operatorId);
+  VELOX_CHECK(it != launchControl_.end());
+  auto* control = it->second[0].get();
+  output.numBlocks = bits::roundUp(numRows_, kBlockSize) / kBlockSize;
+  for (auto id : operands) {
+    auto exe = operandExecutable(id);
+    VELOX_CHECK_NOT_NULL(exe);
+    exe->stream->wait();
+    if (!exe->output[exe->outputOperands.ordinal(id)]) {
+      exe->ensureLazyArrived(operands);
+      VELOX_CHECK_NOT_NULL(exe->output[exe->outputOperands.ordinal(id)].get());
+      exe->stream->wait();
+    }
+  }
+  output.status = copyToHost(control->params.status, output.numBlocks);
+  output.columns.resize(operands.size());
+  for (auto i = 0; i < operands.size(); ++i) {
+    auto exe = operandExecutable(operands[i]);
+    auto ordinal = exe->outputOperands.ordinal(operands[i]);
+    const auto& operand = exe->operands[exe->firstOutputOperandIdx + ordinal];
+    auto& column = output.columns[i];
+    column.vector = exe->output[ordinal].get();
+    column.indices.clear();
+    if (operand.indices) {
+      column.indices = copyToHost(operand.indices, output.numBlocks);
+    }
+  }
+}
+
 void AggregateOperatorState::allocateHeader(int32_t size) {
   VELOX_CHECK_NULL(deviceHead);
   headSize = size;
