@@ -23,8 +23,12 @@ add_executable(
   Main.cpp
 )
 
+add_library(velox_wave_exec_test_deps INTERFACE)
+target_link_libraries(velox_wave_exec_test velox_wave_exec_test_deps)
+
 target_link_libraries(
-  velox_wave_exec_test
+  velox_wave_exec_test_deps
+  INTERFACE
   velox_wave_exec
   velox_wave_mock_reader
   velox_aggregates
@@ -58,6 +62,51 @@ target_link_libraries(
 
 add_test(velox_wave_exec_test velox_wave_exec_test)
 set_tests_properties(velox_wave_exec_test PROPERTIES LABELS cuda_driver)
+
+add_executable(velox_wave_aggregation_test AggregationTest.cpp Main.cpp)
+target_link_libraries(velox_wave_aggregation_test velox_wave_exec_test_deps)
+add_test(velox_wave_aggregation_test velox_wave_aggregation_test)
+set_tests_properties(velox_wave_aggregation_test PROPERTIES LABELS cuda_driver)
+
+add_executable(velox_wave_expression_fuzzer_test WaveExpressionFuzzerTest.cpp Main.cpp)
+target_link_libraries(
+  velox_wave_expression_fuzzer_test
+  velox_wave_exec_test_deps
+  velox_expression_fuzzer
+)
+add_test(velox_wave_expression_fuzzer_test velox_wave_expression_fuzzer_test)
+set_tests_properties(velox_wave_expression_fuzzer_test PROPERTIES LABELS cuda_driver)
+
+if(VELOX_ENABLE_NIMBLE)
+  set(
+    WAVE_NIMBLE_TEST_LIBS
+    velox_wave_exec_test_deps
+    velox_wave_nimble
+    nimble_writer
+    nimble_velox_reader_factory
+    nimble_velox_selective
+  )
+
+  add_executable(velox_wave_nimble_scan_test NimbleScanTest.cpp Main.cpp)
+  target_link_libraries(velox_wave_nimble_scan_test ${WAVE_NIMBLE_TEST_LIBS})
+  add_test(velox_wave_nimble_scan_test velox_wave_nimble_scan_test)
+  set_tests_properties(velox_wave_nimble_scan_test PROPERTIES LABELS cuda_driver)
+
+  add_executable(velox_wave_nimble_fuzzer_test NimbleFuzzerTest.cpp Main.cpp)
+  target_link_libraries(velox_wave_nimble_fuzzer_test ${WAVE_NIMBLE_TEST_LIBS})
+  add_test(velox_wave_nimble_fuzzer_test velox_wave_nimble_fuzzer_test)
+  set_tests_properties(velox_wave_nimble_fuzzer_test PROPERTIES LABELS cuda_driver)
+
+  if(${VELOX_ENABLE_BENCHMARKS})
+    add_executable(
+      velox_wave_decode_benchmark
+      DecodeBenchmark.cpp
+      CpuReaders.cpp
+      TrainingDataGenerator.cpp
+    )
+    target_link_libraries(velox_wave_decode_benchmark ${WAVE_NIMBLE_TEST_LIBS})
+  endif()
+endif()
 
 if(${VELOX_ENABLE_BENCHMARKS})
   add_executable(velox_wave_benchmark WaveBenchmark.cpp)
