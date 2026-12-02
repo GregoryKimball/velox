@@ -944,7 +944,7 @@ class StripeDecode {
       for (const auto& part : parts) {
         views.push_back(part->view());
       }
-      result = cudf::concatenate(views, stream_, mr_);
+      result = cudf::concatenate(views, stream_, withTempMr(mr_));
     }
     NIMBLE_GPU_CHECK(
         result->size() == numRows,
@@ -1340,7 +1340,7 @@ class StripeDecode {
       cudf::data_type type,
       cudf::size_type numRows,
       cudf::mask_state state = cudf::mask_state::UNALLOCATED) {
-    return cudf::make_fixed_width_column(type, numRows, state, stream_, mr_);
+    return cudf::make_fixed_width_column(type, numRows, state, stream_, withTempMr(mr_));
   }
 
   std::unique_ptr<cudf::column> allNulls(
@@ -1348,7 +1348,7 @@ class StripeDecode {
       cudf::size_type numRows) {
     if (type.id() == cudf::type_id::STRING) {
       cudf::string_scalar null{"", false, stream_, mr_};
-      return cudf::make_column_from_scalar(null, numRows, stream_, mr_);
+      return cudf::make_column_from_scalar(null, numRows, stream_, withTempMr(mr_));
     }
     return fixedWidth(type, numRows, cudf::mask_state::ALL_NULL);
   }
@@ -1373,7 +1373,7 @@ class StripeDecode {
       const std::string& value,
       cudf::size_type numRows) {
     cudf::string_scalar scalar{value, true, stream_, mr_};
-    return cudf::make_column_from_scalar(scalar, numRows, stream_, mr_);
+    return cudf::make_column_from_scalar(scalar, numRows, stream_, withTempMr(mr_));
   }
 
   std::unique_ptr<cudf::column> trivialNumeric(
@@ -1795,7 +1795,7 @@ class StripeDecode {
       return nullptr;
     }
     auto repeated = cudf::repeat(
-        cudf::table_view{std::vector<cudf::column_view>{values->view()}}, runLengths->view(), stream_, mr_);
+        cudf::table_view{std::vector<cudf::column_view>{values->view()}}, runLengths->view(), stream_, withTempMr(mr_));
     return std::move(repeated->release()[0]);
   }
 
@@ -1838,7 +1838,7 @@ class StripeDecode {
         cudf::table_view{std::vector<cudf::column_view>{common->view()}},
         isOther->view(),
         stream_,
-        mr_);
+        withTempMr(mr_));
     return std::move(scattered->release()[0]);
   }
 
@@ -1862,7 +1862,7 @@ class StripeDecode {
         cudf::table_view{std::vector<cudf::column_view>{target->view()}},
         present->view(),
         stream_,
-        mr_);
+        withTempMr(mr_));
     return std::move(scattered->release()[0]);
   }
 
@@ -2248,7 +2248,7 @@ std::vector<std::unique_ptr<cudf::column>> NimbleGpuDecoder::decode(
             column.numEntries + 1,
             cudf::mask_state::UNALLOCATED,
             stream,
-            mr);
+            withTempMr(mr));
         entryOffsets = offsets[i]->mutable_view().head<int32_t>();
         checkCuda(cudaMemsetAsync(
             entryOffsets + column.numEntries, 0, sizeof(int32_t), stream.get()));
@@ -2260,12 +2260,12 @@ std::vector<std::unique_ptr<cudf::column>> NimbleGpuDecoder::decode(
               totalRows,
               cudf::mask_state::UNALLOCATED,
               stream,
-              mr);
+              withTempMr(mr));
           out = indices[i]->mutable_view().head<uint8_t>();
         }
       } else {
         columns[i] = cudf::make_fixed_width_column(
-            types[i], totalRows, cudf::mask_state::UNALLOCATED, stream, mr);
+            types[i], totalRows, cudf::mask_state::UNALLOCATED, stream, withTempMr(mr));
         out = columns[i]->mutable_view().head<uint8_t>();
       }
       size_t row = 0;
@@ -2368,7 +2368,7 @@ std::vector<std::unique_ptr<cudf::column>> NimbleGpuDecoder::decode(
       for (const auto& part : parts) {
         views.push_back(part->view());
       }
-      columns[i] = cudf::concatenate(views, stream, mr);
+      columns[i] = cudf::concatenate(views, stream, withTempMr(mr));
     }
   }
   checkCuda(cudaGetLastError());

@@ -84,7 +84,7 @@ const core::TableScanNode* waveScanNode(
   if (node == nullptr) {
     return nullptr;
   }
-  const auto* handle = dynamic_cast<const connector::FileTableHandle*>(
+  const auto* handle = dynamic_cast<const velox::connector::FileTableHandle*>(
       node->tableHandle().get());
   if (handle == nullptr || handle->remainingFilter() != nullptr) {
     return nullptr;
