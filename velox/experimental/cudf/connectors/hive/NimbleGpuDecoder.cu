@@ -1347,7 +1347,7 @@ class StripeDecode {
       cudf::data_type type,
       cudf::size_type numRows) {
     if (type.id() == cudf::type_id::STRING) {
-      cudf::string_scalar null{"", false, stream_, mr_};
+      cudf::string_scalar null{"", false, stream_, withTempMr(mr_)};
       return cudf::make_column_from_scalar(null, numRows, stream_, withTempMr(mr_));
     }
     return fixedWidth(type, numRows, cudf::mask_state::ALL_NULL);
@@ -1372,7 +1372,7 @@ class StripeDecode {
   std::unique_ptr<cudf::column> filledString(
       const std::string& value,
       cudf::size_type numRows) {
-    cudf::string_scalar scalar{value, true, stream_, mr_};
+    cudf::string_scalar scalar{value, true, stream_, withTempMr(mr_)};
     return cudf::make_column_from_scalar(scalar, numRows, stream_, withTempMr(mr_));
   }
 
