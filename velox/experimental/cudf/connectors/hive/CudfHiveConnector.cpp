@@ -26,6 +26,18 @@ namespace facebook::velox::cudf_velox::connector::hive {
 
 using namespace facebook::velox::connector;
 
+namespace {
+CudfHiveConnector::HiveDataSourceHook& hiveDataSourceHook() {
+  static CudfHiveConnector::HiveDataSourceHook hook;
+  return hook;
+}
+} // namespace
+
+// static
+void CudfHiveConnector::setHiveDataSourceHook(HiveDataSourceHook hook) {
+  hiveDataSourceHook() = std::move(hook);
+}
+
 CudfHiveConnector::CudfHiveConnector(
     const std::string& id,
     std::shared_ptr<const facebook::velox::config::ConfigBase> config,
@@ -46,6 +58,7 @@ std::unique_ptr<DataSource> CudfHiveConnector::createDataSource(
   // Problem: this information is in split, not table handle
 
   if (cudfIsRegistered() && isTypeSupportedByCudf(outputType) &&
+      !(hiveDataSourceHook() && hiveDataSourceHook()(*connectorQueryCtx)) &&
       CudfHiveDataSource::isSupported(tableHandle, *connectorQueryCtx)) {
     return std::make_unique<CudfHiveDataSource>(
         outputType,

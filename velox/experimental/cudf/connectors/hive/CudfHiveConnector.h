@@ -51,6 +51,13 @@ class CudfHiveConnector final
     return true;
   }
 
+  /// Returns true for a scan that must get a CPU HiveDataSource instead of a
+  /// CudfHiveDataSource, e.g. a scan that Wave runs through
+  /// HiveDataSource::toWaveDataSource().
+  using HiveDataSourceHook = std::function<bool(const ConnectorQueryCtx&)>;
+
+  static void setHiveDataSourceHook(HiveDataSourceHook hook);
+
   // TODO (dm): Re-add data sink
 
  protected:

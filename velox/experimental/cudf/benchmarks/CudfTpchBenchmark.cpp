@@ -22,6 +22,9 @@
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
+#ifdef VELOX_CUDF_WAVE
+#include "velox/experimental/cudf/wave/WaveCudf.h"
+#endif
 
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveConnector.h"
@@ -74,6 +77,12 @@ DEFINE_bool(
     cudf_hive_serialize_io_requests,
     false,
     "Serialize I/O submissions to prevent interleaving between concurrent splits");
+
+DEFINE_bool(
+    wave_scan,
+    false,
+    "Run Nimble table scans in Wave and the rest of each pipeline in cuDF. "
+    "--wave_max_operators bounds the operators Wave takes");
 
 DEFINE_string(
     cudf_properties,
@@ -128,6 +137,13 @@ void CudfTpchBenchmark::initialize() {
   cudf_velox::registerCudf();
   cudf_velox::registerPrestoFunctions(
       cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+  if (FLAGS_wave_scan) {
+#ifdef VELOX_CUDF_WAVE
+    cudf_velox::registerWaveCudf();
+#else
+    VELOX_FAIL("--wave_scan needs a build with Wave and Nimble");
+#endif
+  }
 
   queryConfigs_[facebook::velox::cudf_velox::CudfFromVelox::kGpuBatchSizeRows] =
       std::to_string(FLAGS_cudf_gpu_batch_size_rows);

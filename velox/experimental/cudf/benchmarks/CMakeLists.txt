@@ -23,6 +23,11 @@ target_link_libraries(
   velox_tpch_benchmark_lib
 )
 
+if(VELOX_ENABLE_WAVE AND VELOX_ENABLE_NIMBLE)
+  target_link_libraries(velox_cudf_tpch_benchmark velox_cudf_wave)
+  target_compile_definitions(velox_cudf_tpch_benchmark PRIVATE VELOX_CUDF_WAVE)
+endif()
+
 # --- TPC-DS benchmarks ---
 
 add_executable(velox_cudf_tpcds_benchmark CudfTpcdsBenchmark.cpp)

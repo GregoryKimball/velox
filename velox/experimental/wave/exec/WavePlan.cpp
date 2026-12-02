@@ -51,6 +51,11 @@ DEFINE_int32(
     wave_assumed_string_bytes,
     24,
     "Assumed number of bytes of a string for costing");
+DEFINE_int32(
+    wave_max_operators,
+    0,
+    "Plan at most this many leading operators of a driver in Wave, e.g. 1 "
+    "for the table scan alone. 0 for no limit");
 
 namespace facebook::velox::wave {
 
@@ -990,6 +995,10 @@ bool CompileState::makeSegments(int32_t& operatorIndex) {
   RowTypePtr outputType;
   RowTypePtr inputType;
   for (; operatorIndex < operators.size(); ++operatorIndex) {
+    if (FLAGS_wave_max_operators > 0 &&
+        operatorIndex >= FLAGS_wave_max_operators) {
+      break;
+    }
     if (!tryPlanOperator(operators[operatorIndex], nodeIndex, outputType)) {
       break;
     }
@@ -997,6 +1006,9 @@ bool CompileState::makeSegments(int32_t& operatorIndex) {
       startNodeId_ = operators[operatorIndex]->planNodeId();
     }
     ++nodeIndex;
+  }
+  if (segments_.empty()) {
+    return false;
   }
   if (!segments_.back().outputType) {
     segments_.back().outputType = outputType;
@@ -2024,7 +2036,9 @@ void CompileState::markWraps(int32_t pipelineIdx) {
 RowTypePtr CompileState::makeOperators(
     int32_t& operatorIndex,
     std::vector<OperandId>& resultOrder) {
-  makeSegments(operatorIndex);
+  if (!makeSegments(operatorIndex)) {
+    return nullptr;
+  }
   auto outputType = segments_.back().outputType;
   for (auto i = 0; i < outputType->size(); ++i) {
     auto op = fieldToOperand(*toSubfield(outputType->nameOf(i)), &topScope_);

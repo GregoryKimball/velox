@@ -18,6 +18,10 @@ add_subdirectory(expression)
 add_subdirectory(serializers)
 add_subdirectory(vector)
 
+if(VELOX_ENABLE_WAVE AND VELOX_ENABLE_NIMBLE)
+  add_subdirectory(wave)
+endif()
+
 if(VELOX_BUILD_TESTING)
   add_subdirectory(tests)
 elseif(VELOX_BUILD_TEST_UTILS)
