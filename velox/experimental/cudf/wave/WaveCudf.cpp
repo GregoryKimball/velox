@@ -145,6 +145,8 @@ void registerWaveCudf() {
   registered = true;
   VELOX_CHECK(cudfIsRegistered(), "Call registerCudf() before registerWaveCudf()");
 
+  // NVRTC setup reads the device of the calling thread's CUDA context.
+  wave::setDevice(wave::getDevice());
   wave::CompiledKernel::initialize();
   wave::registerWave();
   wave::WaveHiveDataSource::registerConnector();
