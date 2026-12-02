@@ -168,13 +168,13 @@ class WaveOperatorAdapter : public OperatorAdapter {
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
       const exec::Operator* op,
-      const core::PlanNodePtr& /*planNode*/,
+      const core::PlanNodePtr& planNode,
       exec::DriverCtx* ctx,
       int32_t operatorId) const override {
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(
         std::make_unique<WaveOutputCopy>(
-            operatorId, ctx, op->outputType(), op->planNodeId()));
+            operatorId, ctx, planNode->outputType(), op->planNodeId()));
     return result;
   }
 
