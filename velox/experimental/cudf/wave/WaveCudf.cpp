@@ -189,7 +189,7 @@ struct WaveRowMap {
         blocks.size() * sizeof(WaveBlockRows),
         cudaMemcpyHostToDevice,
         stream.get());
-    VELOX_CHECK_EQ(error, cudaSuccess, "{}", cudaGetErrorString(error));
+    VELOX_CHECK(error == cudaSuccess, "{}", cudaGetErrorString(error));
     launchWaveRowMap(
         deviceBlocks.data(), output.numBlocks, map.data(), stream.get());
   }
