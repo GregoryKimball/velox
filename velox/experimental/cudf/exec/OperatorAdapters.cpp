@@ -278,6 +278,24 @@ class TableScanAdapter : public OperatorAdapter {
   }
 };
 
+/// Returns the filter of 'op'. FilterProject::initialize() releases the filter
+/// node, so an operator that another driver adapter initialized first gets it
+/// from the plan: the fused filter is 'planNode' itself or its source.
+std::shared_ptr<const core::FilterNode> filterNodeOf(
+    const exec::FilterProject& op,
+    const core::PlanNodePtr& planNode) {
+  if (!op.isInitialized() || !op.exprsAndProjection().hasFilter) {
+    return op.filterNode();
+  }
+  if (auto filter = std::dynamic_pointer_cast<const core::FilterNode>(planNode)) {
+    return filter;
+  }
+  auto filter =
+      std::dynamic_pointer_cast<const core::FilterNode>(planNode->sources()[0]);
+  VELOX_CHECK_NOT_NULL(filter, "No filter node for {}", planNode->id());
+  return filter;
+}
+
 /// FilterProjectAdapter - Replaces with CudfFilterProject
 class FilterProjectAdapter : public OperatorAdapter {
  public:
@@ -301,7 +319,7 @@ class FilterProjectAdapter : public OperatorAdapter {
 
     auto projectPlanNode =
         std::dynamic_pointer_cast<const core::ProjectNode>(planNode);
-    auto filterNode = filterProjectOp->filterNode();
+    auto filterNode = filterNodeOf(*filterProjectOp, planNode);
 
     // cuDF sizes an expression result from an input column. Over a
     // zero-column input a filter has nothing to evaluate against, and only
@@ -373,7 +391,7 @@ class FilterProjectAdapter : public OperatorAdapter {
     auto filterProjectOp = op->as<exec::FilterProject>();
     auto projectPlanNode =
         std::dynamic_pointer_cast<const core::ProjectNode>(planNode);
-    auto filterPlanNode = filterProjectOp->filterNode();
+    auto filterPlanNode = filterNodeOf(*filterProjectOp, planNode);
 
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(

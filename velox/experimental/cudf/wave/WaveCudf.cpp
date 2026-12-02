@@ -169,7 +169,8 @@ void registerWaveCudf() {
                       const exec::DriverFactory& factory,
                       exec::Driver& driver) {
     bool waveAdapted = false;
-    if (const auto* node = waveScanNode(factory, driver)) {
+    const auto* node = waveScanNode(factory, driver);
+    if (node) {
       const auto key =
           scanKey(driver.driverCtx()->task->taskId(), node->id());
       {
@@ -182,7 +183,17 @@ void registerWaveCudf() {
         waveScans.erase(key);
       }
     }
-    return cudfAdapt(factory, driver) || waveAdapted;
+    const bool cudfAdapted = cudfAdapt(factory, driver);
+    if (node) {
+      // Wave's compile initializes all operators of the driver, which then
+      // skips initializing the operators cuDF adds.
+      for (auto* op : driver.operators()) {
+        if (!op->isInitialized()) {
+          op->initialize();
+        }
+      }
+    }
+    return cudfAdapted || waveAdapted;
   };
 
   OperatorAdapterRegistry::getInstance().registerAdapterFront(
