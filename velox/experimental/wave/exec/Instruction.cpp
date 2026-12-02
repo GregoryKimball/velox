@@ -339,6 +339,10 @@ AdvanceResult AbstractReadAggregation::canAdvance(
     int32_t instructionIdx) const {
   AdvanceResult result;
   auto* aggState = reinterpret_cast<AggregateOperatorState*>(state);
+  // A driver that got no splits never created the state.
+  if (aggState == nullptr) {
+    return result;
+  }
   int32_t batchSize = FLAGS_wave_max_reader_batch_rows;
   int32_t rowSize = aggState->rowSize;
   std::lock_guard<std::mutex> l(aggState->mutex);
