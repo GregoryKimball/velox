@@ -97,8 +97,52 @@ const core::TableScanNode* waveScanNode(
   return node;
 }
 
+// Copies the output of Wave. Wave output vectors are views of Wave buffers that
+// the next batch overwrites, and CudfFromVelox holds batches until it has
+// enough rows for one upload.
+class WaveOutputCopy : public exec::Operator {
+ public:
+  WaveOutputCopy(
+      int32_t operatorId,
+      exec::DriverCtx* ctx,
+      RowTypePtr outputType,
+      const std::string& planNodeId)
+      : Operator(
+            ctx,
+            std::move(outputType),
+            operatorId,
+            planNodeId,
+            "WaveOutputCopy") {}
+
+  bool needsInput() const override {
+    return !noMoreInput_ && input_ == nullptr;
+  }
+
+  void addInput(RowVectorPtr input) override {
+    input_ = std::move(input);
+  }
+
+  RowVectorPtr getOutput() override {
+    if (input_ == nullptr) {
+      return nullptr;
+    }
+    auto output = std::static_pointer_cast<RowVector>(
+        BaseVector::copy(*input_, pool()));
+    input_.reset();
+    return output;
+  }
+
+  exec::BlockingReason isBlocked(ContinueFuture* /*future*/) override {
+    return exec::BlockingReason::kNotBlocked;
+  }
+
+  bool isFinished() override {
+    return noMoreInput_ && input_ == nullptr;
+  }
+};
+
 // Keeps the Wave operator when cuDF adapts the driver. Its output is a CPU
-// RowVector, which cuDF uploads with CudfFromVelox.
+// RowVector, which cuDF uploads with CudfFromVelox after a WaveOutputCopy.
 class WaveOperatorAdapter : public OperatorAdapter {
  public:
   WaveOperatorAdapter() : OperatorAdapter("Wave") {}
@@ -123,11 +167,15 @@ class WaveOperatorAdapter : public OperatorAdapter {
   }
 
   std::vector<std::unique_ptr<exec::Operator>> createReplacements(
-      const exec::Operator* /*op*/,
+      const exec::Operator* op,
       const core::PlanNodePtr& /*planNode*/,
-      exec::DriverCtx* /*ctx*/,
-      int32_t /*operatorId*/) const override {
-    return {};
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(
+        std::make_unique<WaveOutputCopy>(
+            operatorId, ctx, op->outputType(), op->planNodeId()));
+    return result;
   }
 
   bool keepOperator() const override {
