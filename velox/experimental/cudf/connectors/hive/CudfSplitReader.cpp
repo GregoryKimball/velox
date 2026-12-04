@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/BufferedInputDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -636,8 +637,12 @@ void CudfSplitReader::setupCudfDataSource() {
   // Helper to create a KvikIO data source.
   auto makeKvikioDataSource = [&]() {
     try {
-      dataSource_ = std::move(
-          cudf::io::make_datasources(makeSourceInfo(*split_)).front());
+      dataSource_ = maybeCacheKvikioDataSource(
+          std::move(cudf::io::make_datasources(makeSourceInfo(*split_)).front()),
+          split_->filePath,
+          velox::cache::AsyncDataCache::getInstance(),
+          split_->cacheable,
+          ioStats_);
     } catch (const std::system_error& e) {
       // KvikIO preserves errno for local opens only.
       // TODO: Ignore missing remote files once KvikIO reports them
