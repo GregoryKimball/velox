@@ -50,8 +50,7 @@
 #include <cudf/search.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
-
-#include <rmm/device_buffer.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -799,17 +798,18 @@ std::unique_ptr<cudf::table> CudfHiveDataSource::applyDynamicValueFilters(
         static_cast<cudf::size_type>(it - readColumnNames_.begin()));
     if (filter.deviceValues == nullptr ||
         filter.deviceValues->type() != keys.type()) {
-      rmm::device_buffer buffer(
-          filter.values.data(),
-          filter.values.size() * sizeof(int64_t),
-          stream,
-          get_output_mr());
-      auto values = std::make_unique<cudf::column>(
+      auto values = cudf::make_numeric_column(
           cudf::data_type{cudf::type_id::INT64},
           static_cast<cudf::size_type>(filter.values.size()),
-          std::move(buffer),
-          rmm::device_buffer{},
-          0);
+          cudf::mask_state::UNALLOCATED,
+          stream,
+          withTempMr(get_output_mr()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          values->mutable_view().data<int64_t>(),
+          filter.values.data(),
+          filter.values.size() * sizeof(int64_t),
+          cudaMemcpyHostToDevice,
+          stream.get()));
       if (keys.type().id() != cudf::type_id::INT64) {
         values = cudf::cast(
             values->view(), keys.type(), stream, withTempMr(get_output_mr()));
