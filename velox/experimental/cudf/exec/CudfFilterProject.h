@@ -92,7 +92,6 @@ class CudfFilterProject : public CudfOperatorBase {
   CudfExpressionPtr filterEvaluator_;
 
   std::vector<IdentityProjection> resultProjections_;
-  std::vector<IdentityProjection> identityProjections_;
 };
 
 /// True when 'projection' is a plan constant over a zero-column 'inputType'.
