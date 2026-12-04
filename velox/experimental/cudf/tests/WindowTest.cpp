@@ -2297,7 +2297,7 @@ TEST_F(CudfWindowTest, unsupportedAggregateInputTypesFallback) {
           .values({realData})
           .window({"avg(v) over (partition by ord) as a"})
           .planNode(),
-      "Partitioned full-partition AVG requires DOUBLE input");
+      "Partitioned full-partition AVG requires DOUBLE or DECIMAL input");
 
   auto integerData = makeRowVector(
       {"p", "v"},
@@ -2310,7 +2310,7 @@ TEST_F(CudfWindowTest, unsupportedAggregateInputTypesFallback) {
           .values({integerData})
           .window({"avg(v) over (partition by p) as a"})
           .planNode(),
-      "Partitioned full-partition AVG requires DOUBLE input");
+      "Partitioned full-partition AVG requires DOUBLE or DECIMAL input");
 
   auto decimalData = makeRowVector(
       {"ord", "d"},
@@ -2606,6 +2606,55 @@ TEST_F(CudfWindowTest, fullPartitionAverage) {
             .window({"avg(v) over (partition by p)"})
             .planNode());
   }
+}
+
+TEST_F(CudfWindowTest, decimalAvgOverPartition) {
+  // Partitions: a tie that rounds away from zero (0.015 -> 0.02), a negative
+  // tie (-0.015 -> -0.02), a repeating mean (5.00 / 3 -> 1.67), a null input
+  // that is skipped, and an all-null partition.
+  const std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const std::vector<int32_t> partitions = {1, 1, 2, 2, 3, 3, 3, 4, 4, 5};
+  const std::vector<std::optional<int64_t>> values = {
+      1, 2, -1, -2, 100, 200, 200, std::nullopt, 300, std::nullopt};
+  const std::vector<std::optional<int64_t>> shortAverages = {
+      2, 2, -2, -2, 167, 167, 167, 300, 300, std::nullopt};
+
+  auto data = makeRowVector(
+      {"id", "p", "d", "l"},
+      {
+          makeFlatVector<int32_t>(ids),
+          makeFlatVector<int32_t>(partitions),
+          makeNullableFlatVector<int64_t>(values, DECIMAL(7, 2)),
+          makeNullableFlatVector<int128_t>(
+              {1, 2, -1, -2, 100, 200, 200, std::nullopt, 300, std::nullopt},
+              DECIMAL(38, 2)),
+      });
+
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .window(
+                      {"avg(d) over (partition by p) as a",
+                       "avg(l) over (partition by p) as b"})
+                  .orderBy({"id"}, false)
+                  .planNode();
+
+  std::vector<std::optional<int128_t>> longAverages;
+  for (const auto& average : shortAverages) {
+    longAverages.push_back(
+        average.has_value() ? std::optional<int128_t>(*average)
+                            : std::nullopt);
+  }
+  auto expected = makeRowVector(
+      {"id", "p", "d", "l", "a", "b"},
+      {
+          data->childAt(0),
+          data->childAt(1),
+          data->childAt(2),
+          data->childAt(3),
+          makeNullableFlatVector<int64_t>(shortAverages, DECIMAL(7, 2)),
+          makeNullableFlatVector<int128_t>(longAverages, DECIMAL(38, 2)),
+      });
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 TEST_F(CudfWindowTest, decimalSumWidensBeforeWindowAggregation) {

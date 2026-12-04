@@ -4442,4 +4442,33 @@ TEST_F(CudfFilterProjectTest, constantProjectionsOverZeroColumns) {
       .assertResults(expected);
 }
 
+// TPC-DS Q5 projects a 0.00 DECIMAL(7, 2) literal beside its input columns.
+TEST_F(CudfFilterProjectTest, decimalConstantProjectionsBesideColumns) {
+  auto data = makeRowVector({makeFlatVector<int64_t>({1, 2, 3, 4})});
+  const auto constant = [](const TypePtr& type,
+                           const Variant& value) -> core::TypedExprPtr {
+    return std::make_shared<core::ConstantTypedExpr>(type, value);
+  };
+  auto plan =
+      PlanBuilder()
+          .values({data})
+          .filter("c0 > 1")
+          .projectExpressions(
+              {std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "c0"),
+               constant(DECIMAL(7, 2), int64_t(0)),
+               constant(DECIMAL(7, 2), int64_t(-1'234)),
+               constant(DECIMAL(38, 2), int128_t(12'345)),
+               constant(DECIMAL(7, 2), Variant::null(TypeKind::BIGINT))})
+          .planNode();
+
+  const vector_size_t numRows = 3;
+  auto expected = makeRowVector(
+      {makeFlatVector<int64_t>({2, 3, 4}),
+       makeConstant<int64_t>(0, numRows, DECIMAL(7, 2)),
+       makeConstant<int64_t>(-1'234, numRows, DECIMAL(7, 2)),
+       makeConstant<int128_t>(12'345, numRows, DECIMAL(38, 2)),
+       BaseVector::createNullConstant(DECIMAL(7, 2), numRows, pool())});
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 } // namespace

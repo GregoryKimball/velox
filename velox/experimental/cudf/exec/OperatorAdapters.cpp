@@ -389,6 +389,11 @@ class FilterProjectAdapter : public OperatorAdapter {
     // Check projects separately
     if (projectPlanNode) {
       for (const auto& projection : projectPlanNode->projections()) {
+        // CudfFilterProject fills a DECIMAL constant from a scalar rather than
+        // evaluating it as an expression.
+        if (projection->isConstantKind() && projection->type()->isDecimal()) {
+          continue;
+        }
         if (!canExprRunOnGpu(
                 projection, ctx->task->queryCtx().get(), op->pool())) {
           LOG_FALLBACK(
