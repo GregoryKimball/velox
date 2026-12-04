@@ -42,6 +42,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <nvtx3/nvtx3.hpp>
 
@@ -257,10 +258,14 @@ std::unique_ptr<cudf::column> computeGlobalAggregate(
       *resultScalar, numRows, stream, withTempMr(mr));
 }
 
-// Compute each partition's average once, then copy it back to every row.
+// Compute each partition's average once, then copy it back to every row. A
+// DECIMAL input must already be DECIMAL128 so the partition sum cannot
+// overflow; its average is rounded half away from zero to resultType, as the
+// CPU avg does.
 std::unique_ptr<cudf::column> computeFullPartitionAverage(
     const cudf::table_view& partitionKeys,
     cudf::column_view input,
+    const TypePtr& resultType,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   cudf::groupby::groupby grouper(
@@ -271,24 +276,46 @@ std::unique_ptr<cudf::column> computeFullPartitionAverage(
           partitionKeys.num_columns(), cudf::order::ASCENDING),
       std::vector<cudf::null_order>(
           partitionKeys.num_columns(), cudf::null_order::BEFORE));
+  const bool isDecimal = cudf::is_fixed_point(input.type());
   std::vector<cudf::groupby::aggregation_request> requests(1);
   requests[0].values = input;
-  requests[0].aggregations.push_back(
-      cudf::make_mean_aggregation<cudf::groupby_aggregation>());
+  if (isDecimal) {
+    requests[0].aggregations.push_back(
+        cudf::make_sum_aggregation<cudf::groupby_aggregation>());
+    requests[0].aggregations.push_back(
+        cudf::make_count_aggregation<cudf::groupby_aggregation>(
+            cudf::null_policy::EXCLUDE));
+  } else {
+    requests[0].aggregations.push_back(
+        cudf::make_mean_aggregation<cudf::groupby_aggregation>());
+  }
   requests[0].aggregations.push_back(
       cudf::make_count_aggregation<cudf::groupby_aggregation>(
           cudf::null_policy::INCLUDE));
   auto [keys, results] = grouper.aggregate(requests, stream, tempMrs());
+  auto& aggregates = results[0].results;
+
+  std::unique_ptr<cudf::column> average;
+  if (isDecimal) {
+    average = finalizeDecimalAverage(
+        std::move(aggregates[0]),
+        std::move(aggregates[1]),
+        resultType,
+        stream,
+        tempMrs());
+  } else {
+    average = std::move(aggregates[0]);
+  }
 
   // The presorted groupby returns groups in partition order. Repeat each mean
   // for every row in its partition, including rows whose AVG input is null.
   auto result = cudf::repeat(
-      cudf::table_view{{results[0].results[0]->view()}},
-      results[0].results[1]->view(),
+      cudf::table_view{{average->view()}},
+      aggregates.back()->view(),
       stream,
       withTempMr(mr));
-  // RMM deallocates results' buffers on this stream after repeat() finishes
-  // reading the mean and count columns.
+  // RMM deallocates the average and count buffers on this stream after
+  // repeat() finishes reading them.
   return std::move(result->release()[0]);
 }
 
@@ -620,15 +647,20 @@ bool CudfWindow::canRunOnGPU(
       }
     }
 
+    const bool isFullPartition =
+        isFullPartitionFrame(func, !windowNode.sortingKeys().empty());
     if (!func.functionCall->inputs().empty()) {
       const auto& argumentType = func.functionCall->inputs()[0]->type();
 
       const bool unsupportedRealSum =
           baseName == "sum" && argumentType->isReal();
       // The final integer cast truncates interval means, while Velox rounds
-      // them.
+      // them. DECIMAL means are rounded only by the partitioned full-partition
+      // path.
       const bool unsupportedAverage = baseName == "avg" &&
-          (argumentType->isDecimal() || argumentType->isIntervalDayTime());
+          (argumentType->isIntervalDayTime() ||
+           (argumentType->isDecimal() &&
+            (!isFullPartition || windowNode.partitionKeys().empty())));
       const bool unsupportedNestedMinMax =
           (baseName == "min" || baseName == "max") &&
           (argumentType->isArray() || argumentType->isMap() ||
@@ -645,15 +677,15 @@ bool CudfWindow::canRunOnGPU(
       }
     }
 
-    const bool isFullPartition =
-        isFullPartitionFrame(func, !windowNode.sortingKeys().empty());
     // Full-partition AVG without partition keys uses the global reduction
     // path, which also supports integer and REAL inputs, even with ORDER BY.
     if (baseName == "avg" && isFullPartition &&
         !windowNode.partitionKeys().empty() &&
-        !func.functionCall->inputs()[0]->type()->isDouble()) {
+        !func.functionCall->inputs()[0]->type()->isDouble() &&
+        !func.functionCall->inputs()[0]->type()->isDecimal()) {
       if (reason) {
-        *reason = "Partitioned full-partition AVG requires DOUBLE input";
+        *reason =
+            "Partitioned full-partition AVG requires DOUBLE or DECIMAL input";
       }
       return false;
     }
@@ -1252,7 +1284,7 @@ RowVectorPtr CudfWindow::doGetOutput() {
           ? makeCountStarInputColumn(
                 sortedView, logicalRowCount_, countStarColOwner, stream_, mr)
           : sortedView.column(*inputColIdx);
-      if (baseName == "sum" &&
+      if ((baseName == "sum" || baseName == "avg") &&
           func.functionCall->inputs()[0]->type()->isDecimal()) {
         inputCol = castDecimal64InputToDecimal128(
             inputCol, decimalSumInputOwners[funcIndex], stream_);
@@ -1270,8 +1302,8 @@ RowVectorPtr CudfWindow::doGetOutput() {
             stream_,
             mr);
       } else if (isFullPartition && baseName == "avg") {
-        windowResultCols[funcIndex] =
-            computeFullPartitionAverage(partKeys, inputCol, stream_, mr);
+        windowResultCols[funcIndex] = computeFullPartitionAverage(
+            partKeys, inputCol, func.functionCall->type(), stream_, mr);
       } else if (
           auto rangeTypes = toBatchRangeWindowTypes(func, isFullPartition)) {
         addRangeRollingRequest(

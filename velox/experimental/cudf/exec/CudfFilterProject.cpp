@@ -160,10 +160,11 @@ void CudfFilterProject::initialize() {
 
     for (column_index_t i = 0; i < project_->projections().size(); i++) {
       auto& projection = project_->projections()[i];
-      if (isConstantProjectionOverZeroColumns(inputType, projection)) {
-        // There is no input column to size an expression result from, so the
-        // constant is kept as a scalar and filled to the row count of each
-        // batch in project(). The scalar is cast once to the type the pipeline
+      if (projection->isConstantKind()) {
+        // A constant is kept as a scalar and filled to the row count of each
+        // batch in project(); over a zero-column input there is no column to
+        // size an expression result from, and no expression evaluator takes a
+        // DECIMAL literal. The scalar is cast once to the type the pipeline
         // carries, e.g. INT64 for an INTERVAL DAY TO SECOND duration.
         auto scalar =
             makeScalarFromConstantExpr(projection, operatorCtx_->pool());
