@@ -52,6 +52,10 @@ struct CudfConfig {
       "cudf.batch_size_max_threshold"};
   static constexpr const char* kCudfConcatOptimizationEnabled{
       "cudf.concat_optimization_enabled"};
+  static constexpr const char* kCudfDynamicFilterEnabled{
+      "cudf.dynamic_filter_enabled"};
+  static constexpr const char* kCudfDynamicFilterMaxValues{
+      "cudf.dynamic_filter_max_values"};
   static constexpr const char* kCudfStreamingGroupbyEnabled{
       "cudf.streaming_groupby_enabled"};
   static constexpr const char* kCudfStreamingGroupbyCapacityMultiplier{
@@ -174,6 +178,17 @@ struct CudfConfig {
   /// batchSizeMinBytes is reached, or batchSizeMinThreshold otherwise.
   /// batchSizeMaxThreshold limits the rows in a concatenated batch.
   bool concatOptimizationEnabled{false};
+
+  /// Whether cuDF hash joins push filters on their build keys into the cuDF
+  /// table scans of their probe side, when the query config allows hash probe
+  /// dynamic filter pushdown. Like the CPU hash probe, a join pushes only into
+  /// a scan in its own driver, so the scan sees the filter of a broadcast or
+  /// colocated join but not of a partitioned one.
+  bool dynamicFilterEnabled{false};
+
+  /// Most distinct build key values a pushed-down filter lists. A join with
+  /// more pushes the range from the smallest to the largest key instead.
+  int64_t dynamicFilterMaxValues{100'000};
 
   /// Use libcudf's persistent streaming_groupby for eligible final grouped
   /// aggregations. This is opt-in while it supports only a subset of the

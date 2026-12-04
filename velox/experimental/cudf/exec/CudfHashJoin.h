@@ -26,6 +26,7 @@
 #include "velox/core/PlanNode.h"
 #include "velox/exec/JoinBridge.h"
 #include "velox/exec/Operator.h"
+#include "velox/type/Filter.h"
 #include "velox/vector/ComplexVector.h"
 
 #include <cudf/ast/expressions.hpp>
@@ -79,7 +80,15 @@ class CudfHashJoinBridge : public exec::JoinBridge {
 
   std::shared_ptr<CudaEvent> getBuildReadyEvent();
 
+  /// Sets the filters the probe pushes down, one per join key, null for a key
+  /// without one. Must be called before setHashTable().
+  void setDynamicFilters(std::vector<common::FilterPtr> dynamicFilters);
+
+  std::vector<common::FilterPtr> dynamicFilters();
+
  private:
+  /** @brief Filters on the build keys for the probe to push down, if any */
+  std::vector<common::FilterPtr> dynamicFilters_;
   /** @brief Hash tables and join objects transferred from build to probe
    * operators */
   std::optional<hash_type> hashObject_;
@@ -171,6 +180,11 @@ class CudfHashJoinProbe : public CudfOperatorBase {
 
  private:
   void waitForBuildReady(cuda::stream_ref stream);
+
+  /// Pushes the build's filters on the join keys into the upstream operators
+  /// of this driver that accept them.
+  void pushdownDynamicFilters(
+      const std::vector<common::FilterPtr>& dynamicFilters);
 
   /// Registers a stream that is about to read hashObject_, rightMatchedFlags_,
   /// scalars_, tree_, or filterEvaluator_. Must be called before submitting

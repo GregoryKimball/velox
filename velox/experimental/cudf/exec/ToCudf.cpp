@@ -582,6 +582,17 @@ void CudfConfig::initialize(
     concatOptimizationEnabled =
         folly::to<bool>(config[kCudfConcatOptimizationEnabled]);
   }
+  if (config.find(kCudfDynamicFilterEnabled) != config.end()) {
+    dynamicFilterEnabled = folly::to<bool>(config[kCudfDynamicFilterEnabled]);
+  }
+  if (config.find(kCudfDynamicFilterMaxValues) != config.end()) {
+    dynamicFilterMaxValues =
+        folly::to<int64_t>(config[kCudfDynamicFilterMaxValues]);
+    VELOX_USER_CHECK_GE(
+        dynamicFilterMaxValues,
+        0,
+        "cuDF dynamic filter maximum value count must not be negative");
+  }
   if (config.find(kCudfStreamingGroupbyEnabled) != config.end()) {
     streamingGroupbyEnabled =
         folly::to<bool>(config[kCudfStreamingGroupbyEnabled]);

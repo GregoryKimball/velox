@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 
 #include "velox/connectors/hive/HiveConnector.h"
@@ -44,7 +45,7 @@ class CudfHiveConnector final
       ConnectorQueryCtx* connectorQueryCtx) override final;
 
   bool canAddDynamicFilter() const override {
-    return false;
+    return CudfConfig::getInstance().dynamicFilterEnabled;
   }
 
   bool supportsSplitPreload() const override {

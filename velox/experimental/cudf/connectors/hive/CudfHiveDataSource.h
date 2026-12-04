@@ -90,13 +90,16 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
 
   void setFromDataSource(std::unique_ptr<DataSource> source) override;
 
+  /// Narrows the rows of later splits to those 'filter' accepts in an output
+  /// column, for a filter that is a range or list of integers or rejects every
+  /// row. The scan ignores other filters, which the join producing them
+  /// applies anyway. A range compiles into the Parquet reader's filter and a
+  /// list also checks each read batch for its values.
+  /// NOTE: A split the TableScan preloaded before the filter arrived reads with
+  /// the filters it was prepared with, plus the value lists.
   void addDynamicFilter(
-      column_index_t /*outputChannel*/,
-      const std::shared_ptr<facebook::velox::common::Filter>& /*filter*/)
-      override {
-    VELOX_NYI(
-        "Dynamic filters not yet implemented by cudf::CudfHiveConnector.");
-  }
+      column_index_t outputChannel,
+      const std::shared_ptr<facebook::velox::common::Filter>& filter) override;
 
   std::optional<RowVectorPtr> next(
       uint64_t size,
@@ -230,6 +233,23 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Counts the current split as skipped without opening it.
   void recordSkippedSplit();
 
+  // Compiles 'subfieldFilters_' into 'subfieldFilterAst_' at the logical
+  // column types, or leaves it null if there are none.
+  void buildSubfieldFilterAst();
+
+  // Keeps the rows of 'table', laid out as 'readColumnNames_', whose value of
+  // each column in 'dynamicValueFilters_' is one of its values.
+  std::unique_ptr<cudf::table> applyDynamicValueFilters(
+      std::unique_ptr<cudf::table> table,
+      cuda::stream_ref stream);
+
+  // Values a dynamic filter accepts in a read column.
+  struct DynamicValueFilter {
+    std::vector<int64_t> values;
+    // 'values' on the device at the type of the column, made on first use.
+    std::unique_ptr<cudf::column> deviceValues;
+  };
+
   RowTypePtr cachedTableRowType_{};
 
   memory::MemoryPool* const pool_;
@@ -307,6 +327,24 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Whether a partition key filter rejected the current split, which then has
   // no split reader.
   bool splitSkipped_{false};
+
+  // Dynamic filters listing values, by read column name.
+  std::unordered_map<std::string, DynamicValueFilter> dynamicValueFilters_;
+
+  // Whether a dynamic filter changed 'subfieldFilters_' since
+  // 'subfieldFilterAst_' was compiled, or the AST was adopted from a preloaded
+  // data source that may predate the dynamic filters here.
+  bool subfieldFilterAstStale_{false};
+
+  // Whether any dynamic filter was added.
+  bool hasDynamicFilters_{false};
+
+  // Whether a dynamic filter rejects every row, in which case later splits
+  // are skipped without opening them.
+  bool dynamicFilterRejectsAllRows_{false};
+
+  // Rows read that the dynamic value lists dropped.
+  uint64_t dynamicFilterDroppedRows_{0};
 };
 
 } // namespace facebook::velox::cudf_velox::connector::hive

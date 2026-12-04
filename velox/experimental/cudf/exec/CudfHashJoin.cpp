@@ -47,6 +47,7 @@
 #include <cudf/search.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
@@ -57,10 +58,105 @@
 #include <algorithm>
 #include <iterator>
 #include <optional>
+#include <utility>
 
 namespace facebook::velox::cudf_velox {
 
 namespace {
+
+// Returns whether the join pushes filters on its build keys into its probe
+// side: when enabled, for the join types whose probe rows without a match
+// produce no output, as the CPU hash probe does.
+bool pushesDynamicFilters(
+    const core::HashJoinNode& joinNode,
+    const core::QueryConfig& queryConfig) {
+  if (!CudfConfig::getInstance().dynamicFilterEnabled ||
+      !queryConfig.hashProbeDynamicFilterPushdownEnabled()) {
+    return false;
+  }
+  const auto joinType = joinNode.joinType();
+  return isInnerJoin(joinType) || isLeftSemiFilterJoin(joinType) ||
+      isRightSemiFilterJoin(joinType) || isRightJoin(joinType);
+}
+
+// Returns a filter that accepts every non-null value of 'keys', the key column
+// of each build batch, or null if the keys are not integers or all null. The
+// filter lists the distinct values if there are at most 'maxValues', and is
+// their range otherwise. No filter admits null, since a null build key matches
+// no probe row.
+common::FilterPtr makeDynamicFilter(
+    const std::vector<cudf::column_view>& keys,
+    int64_t maxValues,
+    cuda::stream_ref stream) {
+  using cudf::type_id;
+  std::vector<int64_t> values;
+  bool listValues = true;
+  std::optional<int64_t> min;
+  std::optional<int64_t> max;
+  for (const auto& key : keys) {
+    switch (key.type().id()) {
+      case type_id::INT8:
+      case type_id::INT16:
+      case type_id::INT32:
+      case type_id::INT64:
+        break;
+      default:
+        return nullptr;
+    }
+    if (key.null_count() == key.size()) {
+      continue;
+    }
+    auto nonNull =
+        cudf::drop_nulls(cudf::table_view{{key}}, {0}, stream, tempMrs());
+    auto wide = cudf::cast(
+        nonNull->view().column(0),
+        cudf::data_type{type_id::INT64},
+        stream,
+        tempMrs());
+    const auto [low, high] = cudf::minmax(wide->view(), stream, tempMrs());
+    const auto lowValue =
+        static_cast<cudf::numeric_scalar<int64_t>*>(low.get())->value(stream);
+    const auto highValue =
+        static_cast<cudf::numeric_scalar<int64_t>*>(high.get())->value(stream);
+    min = min.has_value() ? std::min(*min, lowValue) : lowValue;
+    max = max.has_value() ? std::max(*max, highValue) : highValue;
+    if (!listValues) {
+      continue;
+    }
+    auto distinct = cudf::distinct(
+        cudf::table_view{{wide->view()}},
+        {0},
+        cudf::duplicate_keep_option::KEEP_ANY,
+        cudf::null_equality::EQUAL,
+        cudf::nan_equality::ALL_EQUAL,
+        stream,
+        tempMrs());
+    const auto distinctValues = distinct->view().column(0);
+    if (std::cmp_greater(values.size() + distinctValues.size(), maxValues)) {
+      listValues = false;
+      values.clear();
+      continue;
+    }
+    const auto offset = values.size();
+    values.resize(offset + distinctValues.size());
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        values.data() + offset,
+        distinctValues.data<int64_t>(),
+        distinctValues.size() * sizeof(int64_t),
+        cudaMemcpyDeviceToHost,
+        stream.get()));
+    stream.sync();
+  }
+  if (!min.has_value()) {
+    return nullptr;
+  }
+  if (!listValues) {
+    return std::make_shared<common::BigintRange>(*min, *max, false);
+  }
+  std::sort(values.begin(), values.end());
+  values.erase(std::unique(values.begin(), values.end()), values.end());
+  return common::createBigintValues(values, false);
+}
 
 vector_size_t filteredOutputNumRows(
     bool zeroColumnOutput,
@@ -285,6 +381,17 @@ std::shared_ptr<CudaEvent> CudfHashJoinBridge::getBuildReadyEvent() {
   return buildReadyEvent_;
 }
 
+void CudfHashJoinBridge::setDynamicFilters(
+    std::vector<common::FilterPtr> dynamicFilters) {
+  std::lock_guard<std::mutex> l(mutex_);
+  dynamicFilters_ = std::move(dynamicFilters);
+}
+
+std::vector<common::FilterPtr> CudfHashJoinBridge::dynamicFilters() {
+  std::lock_guard<std::mutex> l(mutex_);
+  return dynamicFilters_;
+}
+
 CudfHashJoinBuild::CudfHashJoinBuild(
     int32_t operatorId,
     exec::DriverCtx* driverCtx,
@@ -379,6 +486,21 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
     }
   }
 
+  std::vector<common::FilterPtr> dynamicFilters;
+  if (pushesDynamicFilters(
+          *joinNode_, operatorCtx_->driverCtx()->queryConfig())) {
+    dynamicFilters.reserve(buildKeyIndices.size());
+    for (const auto keyIndex : buildKeyIndices) {
+      std::vector<cudf::column_view> keys;
+      keys.reserve(tbls.size());
+      for (const auto& tbl : tbls) {
+        keys.push_back(tbl->view().column(keyIndex));
+      }
+      dynamicFilters.push_back(makeDynamicFilter(
+          keys, CudfConfig::getInstance().dynamicFilterMaxValues, stream));
+    }
+  }
+
   auto buildReadyEvent = std::make_shared<CudaEvent>(cudaEventDisableTiming);
   buildReadyEvent->recordFrom(stream);
 
@@ -394,6 +516,7 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
 
   cudfHashJoinBridge->setBuildStream(stream);
   cudfHashJoinBridge->setBuildReadyEvent(std::move(buildReadyEvent));
+  cudfHashJoinBridge->setDynamicFilters(std::move(dynamicFilters));
   cudfHashJoinBridge->setHashTable(
       std::make_optional(
           std::make_pair(std::move(shared_tbls), std::move(hashObjects))));
@@ -483,6 +606,22 @@ void CudfHashJoinProbe::waitForBuildReady(cuda::stream_ref stream) {
   if (buildReadyEvent_ != nullptr) {
     buildReadyEvent_->waitOn(stream);
   }
+}
+
+void CudfHashJoinProbe::pushdownDynamicFilters(
+    const std::vector<common::FilterPtr>& dynamicFilters) {
+  if (std::ranges::none_of(dynamicFilters, [](const auto& filter) {
+        return filter != nullptr;
+      })) {
+    return;
+  }
+  VELOX_CHECK_EQ(dynamicFilters.size(), leftKeyIndices_.size());
+  const std::vector<column_index_t> keyChannels(
+      leftKeyIndices_.begin(), leftKeyIndices_.end());
+  operatorCtx_->driverCtx()->driver->pushdownFilters(
+      this, keyChannels, [&](column_index_t keyIndex) {
+        return dynamicFilters[keyIndex];
+      });
 }
 
 void CudfHashJoinProbe::initialize() {
@@ -2302,6 +2441,7 @@ exec::BlockingReason CudfHashJoinProbe::isBlocked(ContinueFuture* future) {
   hashObject_ = std::move(hashObject);
   buildStream_ = cudfJoinBridge->getBuildStream();
   buildReadyEvent_ = cudfJoinBridge->getBuildReadyEvent();
+  pushdownDynamicFilters(cudfJoinBridge->dynamicFilters());
 
   // Lazy initialize matched flags only when build side is done
   if (joinNode_->isRightJoin() || joinNode_->isFullJoin()) {
