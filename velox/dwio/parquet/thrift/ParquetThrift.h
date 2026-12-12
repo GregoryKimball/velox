@@ -151,15 +151,20 @@ inline size_t calculateConsumedBytes(
 // single contiguous buffer by coalescing unconsumed bytes with newly read data.
 //
 // When the protocol reader needs more data, this refiller:
-// 1. Reads new data from the stream
-// 2. Creates a contiguous buffer containing unconsumed bytes + new data
+// 1. Copies the unconsumed bytes of the current buffer
+// 2. Appends new data read from the stream
 // 3. Continues reading until requested bytes are available
+//
+// The unconsumed bytes must be copied before reading from the stream:
+// SeekableInputStream::Next() may reuse the memory of the buffer it returned
+// previously (DirectInputStream does when it loads the next quantum).
 //
 // The coalesced buffer is necessary because Thrift deserialization may create
 // pointers into the buffer that must remain valid throughout deserialization.
 //
 // Tracks metrics to calculate total bytes consumed from the stream:
-// - totalBytesReadBeforeRefill: Bytes consumed from initial buffer
+// - totalBytesReadBeforeRefill: Bytes consumed from the initial buffer and from
+//   each coalesced buffer before it was replaced by the next refill
 // - currentDataBytesInRefill: Unconsumed bytes when refiller was called
 // - coalescedBufferStart/Size: Address range of the coalesced buffer
 class ThriftStreamRefiller {
@@ -186,18 +191,17 @@ class ThriftStreamRefiller {
       int32_t totalBytesRead,
       int32_t requestedBytes) {
     usedRefiller_ = true;
-    totalBytesReadBeforeRefill_ = totalBytesRead;
+    // 'totalBytesRead' counts from the start of the current buffer, which is
+    // the coalesced buffer of the previous refill if there was one.
+    totalBytesReadBeforeRefill_ += totalBytesRead;
     currentDataBytesInRefill_ = currentDataBytes;
 
-    const void* data;
-    int32_t dataBytes{0};
-    if (!streamReader_.readNext(&data, &dataBytes) || dataBytes == 0) {
+    auto coalescedBuffer = folly::IOBuf::copyBuffer(
+        currentData, currentDataBytes, 0, requestedBytes);
+    if (!appendFromStream(coalescedBuffer.get(), requestedBytes)) {
       // Return nullptr to signal end of stream
       return nullptr;
     }
-
-    auto coalescedBuffer = createCoalescedBuffer(
-        currentData, currentDataBytes, data, dataBytes, requestedBytes);
 
     coalescedBufferStart_ = coalescedBuffer->data();
     coalescedBufferSize_ = coalescedBuffer->length();
@@ -216,40 +220,21 @@ class ThriftStreamRefiller {
     buffer->append(dataBytes);
   }
 
-  // Creates a contiguous buffer that includes:
-  // 1. The unconsumed bytes from currentData
-  // 2. The new data just read from the stream
-  // 3. Additional data read until requestedBytes is satisfied
-  // This ensures all deserialized data points to a single stable buffer.
-  std::unique_ptr<folly::IOBuf> createCoalescedBuffer(
-      const uint8_t* currentData,
-      int32_t currentDataBytes,
-      const void* initialData,
-      int32_t initialDataBytes,
-      int32_t requestedBytes) {
-    std::unique_ptr<folly::IOBuf> coalescedBuffer;
-    size_t totalSize = currentDataBytes + initialDataBytes;
-
-    if (currentDataBytes > 0) {
-      coalescedBuffer = folly::IOBuf::copyBuffer(currentData, currentDataBytes);
-      appendToContiguousBuffer(
-          coalescedBuffer.get(), initialData, initialDataBytes);
-    } else {
-      coalescedBuffer = folly::IOBuf::copyBuffer(initialData, initialDataBytes);
-    }
-
-    while (totalSize < requestedBytes) {
+  // Appends at least one stream buffer to 'buffer', then more until it holds
+  // 'requestedBytes' or the stream ends. Each stream buffer is copied before
+  // the next read. Returns false if the stream had no data.
+  bool appendFromStream(folly::IOBuf* buffer, int32_t requestedBytes) {
+    bool appended = false;
+    do {
       const void* data = nullptr;
       int32_t dataBytes = 0;
       if (!streamReader_.readNext(&data, &dataBytes) || dataBytes == 0) {
         break;
       }
-
-      appendToContiguousBuffer(coalescedBuffer.get(), data, dataBytes);
-      totalSize += dataBytes;
-    }
-
-    return coalescedBuffer;
+      appendToContiguousBuffer(buffer, data, dataBytes);
+      appended = true;
+    } while (buffer->length() < static_cast<size_t>(requestedBytes));
+    return appended;
   }
 
   StreamReader& streamReader_;

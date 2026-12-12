@@ -960,3 +960,120 @@ TEST_F(ParquetPageReaderTest, refillSpansMultipleStreamChunks) {
   EXPECT_EQ(*second.type(), thrift::PageType::DATA_PAGE);
   EXPECT_EQ(*second.data_page_header()->num_values(), 11);
 }
+
+namespace {
+
+// Serves 'data' in blocks of 'blockSize' bytes from one buffer that every
+// Next() overwrites, so the bytes the previous Next() returned are gone.
+// ZeroCopyInputStream allows this, and DirectInputStream does it when it loads
+// the next quantum into its existing allocation.
+class ReusedBufferInputStream : public SeekableInputStream {
+ public:
+  ReusedBufferInputStream(std::string data, int32_t blockSize)
+      : data_(std::move(data)), buffer_(blockSize, '\0') {}
+
+  bool Next(const void** data, int32_t* size) override {
+    if (position_ >= data_.size()) {
+      *size = 0;
+      return false;
+    }
+    *size = static_cast<int32_t>(
+        std::min<uint64_t>(buffer_.size(), data_.size() - position_));
+    std::fill(buffer_.begin(), buffer_.end(), '\xFF');
+    memcpy(buffer_.data(), data_.data() + position_, *size);
+    position_ += *size;
+    *data = buffer_.data();
+    return true;
+  }
+
+  void BackUp(int32_t count) override {
+    position_ -= count;
+  }
+
+  bool SkipInt64(int64_t count) override {
+    const uint64_t target = position_ + count;
+    position_ = std::min<uint64_t>(target, data_.size());
+    return target <= data_.size();
+  }
+
+  int64_t ByteCount() const override {
+    return static_cast<int64_t>(position_);
+  }
+
+  void seekToPosition(PositionProvider& /*position*/) override {
+    VELOX_UNSUPPORTED();
+  }
+
+  std::string getName() const override {
+    return "ReusedBufferInputStream";
+  }
+
+  size_t positionSize() const override {
+    return 1;
+  }
+
+ private:
+  const std::string data_;
+  std::string buffer_;
+  uint64_t position_{0};
+};
+
+} // namespace
+
+// A page header that straddles stream buffers must decode when the stream
+// reuses the memory of the previous buffer, as DirectInputStream does at a load
+// quantum boundary. The refiller has to copy the unconsumed bytes of the
+// current buffer before it reads the next one.
+TEST_F(ParquetPageReaderTest, refillWithReusedStreamBuffer) {
+  const std::vector<int32_t> numValues = {7, 11, 300, 70'000};
+  std::string chunk;
+  for (auto n : numValues) {
+    chunk += serializePageHeader(createDataPageV1Header(0, 0, n));
+  }
+
+  for (int32_t blockSize = 1; blockSize <= chunk.size(); ++blockSize) {
+    SCOPED_TRACE(fmt::format("blockSize {}", blockSize));
+    dwio::common::ColumnRuntimeStats stats{TypeKind::BIGINT};
+    auto pageReader = std::make_unique<PageReader>(
+        std::make_unique<ReusedBufferInputStream>(chunk, blockSize),
+        *leafPool_,
+        common::CompressionKind::CompressionKind_NONE,
+        chunk.size(),
+        stats);
+    for (auto n : numValues) {
+      auto header = pageReader->readPageHeader();
+      EXPECT_EQ(*header.type(), thrift::PageType::DATA_PAGE);
+      EXPECT_EQ(*header.data_page_header()->num_values(), n);
+    }
+  }
+}
+
+// When one page header needs several refills, the bytes consumed before each
+// refill must all count towards the header size. Otherwise the reader loses
+// track of the page boundaries and reads past the end of the column chunk.
+TEST_F(ParquetPageReaderTest, refillCountsBytesOfEveryRefill) {
+  constexpr int32_t kNumPages = 3;
+  constexpr int32_t kValuesPerPage = 5;
+  const std::string pageData(kValuesPerPage * sizeof(int64_t), '\0');
+  std::string chunk;
+  for (auto i = 0; i < kNumPages; ++i) {
+    chunk += serializePageHeader(createDataPageV1Header(
+                 pageData.size(), pageData.size(), kValuesPerPage)) +
+        pageData;
+  }
+
+  for (uint64_t blockSize = 1; blockSize <= chunk.size(); ++blockSize) {
+    SCOPED_TRACE(fmt::format("blockSize {}", blockSize));
+    dwio::common::ColumnRuntimeStats stats{TypeKind::BIGINT};
+    auto pageReader = std::make_unique<PageReader>(
+        std::make_unique<SeekableArrayInputStream>(
+            chunk.data(), chunk.size(), blockSize),
+        *leafPool_,
+        common::CompressionKind::CompressionKind_NONE,
+        chunk.size(),
+        stats);
+    // Skipping every row reads each page header and must stop at the end of
+    // the chunk.
+    pageReader->skip(kNumPages * kValuesPerPage);
+  }
+}
