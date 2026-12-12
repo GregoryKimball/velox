@@ -24,6 +24,7 @@
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/expression/prestosql/ArrayJoinFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/DateAddFunction.h"
+#include "velox/experimental/cudf/expression/prestosql/DateDiffFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/DatePlusIntervalFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/SplitFunction.h"
 #include "velox/experimental/cudf/expression/prestosql/UnixtimeFunctions.h"
@@ -480,6 +481,25 @@ void registerPrestoFunctions(const std::string& prefix) {
       true,
       [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
         return prestosql::DateAddFunction::canEvaluate(expr);
+      });
+
+  registerCudfFunction(
+      prefix + "date_diff",
+      [](const std::string&,
+         const core::TypedExprPtr& expr,
+         memory::MemoryPool* pool,
+         const core::QueryConfig&) {
+        return std::make_shared<prestosql::DateDiffFunction>(expr, pool);
+      },
+      {FunctionSignatureBuilder()
+           .returnType("bigint")
+           .constantArgumentType("varchar")
+           .argumentType("date")
+           .argumentType("date")
+           .build()},
+      true,
+      [](const core::TypedExprPtr& expr, const core::QueryConfig&) {
+        return prestosql::DateDiffFunction::canEvaluate(expr);
       });
 
   registerCudfFunction(

@@ -34,6 +34,7 @@ add_library(
   PrestoFunctions.cpp
   prestosql/ArrayJoinFunction.cpp
   prestosql/DateAddFunction.cpp
+  prestosql/DateDiffFunction.cpp
   prestosql/DatePlusIntervalFunction.cpp
   prestosql/SplitFunction.cpp
   prestosql/UnixtimeFunctions.cpp
