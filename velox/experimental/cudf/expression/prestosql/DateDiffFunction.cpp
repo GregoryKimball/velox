@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/expression/AstUtils.h"
 #include "velox/experimental/cudf/expression/prestosql/DateDiffFunction.h"
 
+#include "velox/functions/lib/TimeUtils.h"
 #include "velox/vector/ConstantVector.h"
 
 #include <cudf/binaryop.hpp>
@@ -41,7 +42,7 @@ bool DateDiffFunction::canEvaluate(const core::TypedExprPtr& expr) {
   if (!unitString.has_value()) {
     return false;
   }
-  auto unit = functions::getDateUnit(*unitString, false);
+  auto unit = functions::fromDateTimeUnitString(*unitString, false);
   return unit.has_value() &&
       (*unit == DateTimeUnit::kDay || *unit == DateTimeUnit::kWeek);
 }
@@ -52,8 +53,8 @@ DateDiffFunction::DateDiffFunction(
   VELOX_CHECK(
       canEvaluate(expr),
       "date_diff expression cannot be evaluated by prestosql::DateDiffFunction");
-  unit_ =
-      *functions::getDateUnit(*constantVarcharValue(expr->inputs()[0]), true);
+  unit_ = *functions::fromDateTimeUnitString(
+      *constantVarcharValue(expr->inputs()[0]), true);
 
   auto literal =
       [&](const core::TypedExprPtr& input) -> std::optional<LiteralDate> {
