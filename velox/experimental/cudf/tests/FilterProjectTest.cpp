@@ -1365,6 +1365,56 @@ TEST_F(CudfFilterProjectTest, dateAddDateNullDateSkipsValueRangeCheck) {
   assertProjectMatchesVelox(vectors, projections);
 }
 
+TEST_F(CudfFilterProjectTest, dateDiffDateColumns) {
+  auto data = makeRowVector(
+      {"ship", "receipt"},
+      {makeNullableFlatVector<int32_t>(
+           {toDateDays("1995-03-15"),
+            toDateDays("1995-03-15"),
+            toDateDays("2020-02-29"),
+            toDateDays("1969-12-25"),
+            std::nullopt,
+            toDateDays("1998-12-01")},
+           DATE()),
+       makeNullableFlatVector<int32_t>(
+           {toDateDays("1995-03-15"),
+            toDateDays("1995-03-07"),
+            toDateDays("2021-03-01"),
+            toDateDays("1970-01-08"),
+            toDateDays("1995-01-01"),
+            std::nullopt},
+           DATE())});
+  std::vector<RowVectorPtr> vectors{data};
+
+  const std::vector<std::string> projections{
+      "date_diff('day', ship, receipt) AS days",
+      "date_diff('week', ship, receipt) AS weeks",
+      "date_diff('day', receipt, ship) AS days_back",
+      "date_diff('week', receipt, ship) AS weeks_back"};
+  assertProjectMatchesVelox(vectors, projections);
+}
+
+TEST_F(CudfFilterProjectTest, dateDiffDateLiteral) {
+  auto data = makeNamedRowVector(
+      "event_date",
+      makeNullableFlatVector<int32_t>(
+          {toDateDays("1992-01-01"),
+           toDateDays("1998-08-02"),
+           toDateDays("1991-12-24"),
+           toDateDays("2020-01-31"),
+           std::nullopt},
+          DATE()));
+  std::vector<RowVectorPtr> vectors{data};
+
+  const std::vector<std::string> projections{
+      "date_diff('day', DATE '1992-01-01', event_date) AS since_start",
+      "date_diff('week', DATE '1992-01-01', event_date) AS weeks_since",
+      "date_diff('day', event_date, DATE '2020-01-31') AS until_end",
+      "date_diff('week', event_date, DATE '2020-01-31') AS weeks_until",
+      "date_diff('day', CAST(NULL AS DATE), event_date) AS null_from"};
+  assertProjectMatchesVelox(vectors, projections);
+}
+
 TEST_F(CudfFilterProjectTest, dateTruncTimestampUnits) {
   auto vectors = makeTimestampExtractVectors();
   const std::vector<std::string> projections{
