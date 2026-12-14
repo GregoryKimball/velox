@@ -853,6 +853,7 @@ class CachingDataSource final : public cudf::io::datasource {
   std::unique_ptr<buffer>
   device_read(size_t offset, size_t bytes, cuda::stream_ref stream) override {
     const auto readSize = reader_->trimToFile(offset, bytes);
+    ensureCudaContextForThread();
     rmm::device_buffer result(readSize, stream, get_temp_mr());
     const auto bytesRead = device_read(
         offset, readSize, static_cast<uint8_t*>(result.data()), stream);
