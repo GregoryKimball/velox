@@ -279,7 +279,7 @@ class CachingDataSourceTest : public testing::Test {
         std::make_unique<AsyncMemorySource>(read_, control),
         path_,
         cache_.get(),
-        true,
+        /*cacheable=*/true,
         stats_,
         /*ioStatistics=*/nullptr);
   }
@@ -517,7 +517,7 @@ TEST_F(CachingDataSourceTest, cachedPieceIsCopiedInChunks) {
       std::make_unique<MemorySource>(read_),
       path_,
       cache.get(),
-      true,
+      /*cacheable=*/true,
       stats_,
       /*ioStatistics=*/nullptr);
   rmm::cuda_stream stream;
@@ -598,7 +598,7 @@ TEST_F(CachingDataSourceTest, hostMissHitAndFileIdentity) {
       std::make_unique<MemorySource>(read_),
       "s3://test/another-file",
       cache_.get(),
-      true,
+      /*cacheable=*/true,
       /*ioStats=*/nullptr,
       /*ioStatistics=*/nullptr);
   anotherFile->host_read(17, 512);
@@ -624,7 +624,7 @@ TEST_F(CachingDataSourceTest, ramMissReadsFromSsd) {
       std::make_unique<MemorySource>(read_),
       path_,
       cache.get(),
-      true,
+      /*cacheable=*/true,
       stats_,
       ioStatistics_);
 
@@ -678,7 +678,7 @@ TEST_F(CachingDataSourceTest, failedSsdReadFallsBackToKvikio) {
       std::make_unique<MemorySource>(read_),
       path_,
       cache.get(),
-      true,
+      /*cacheable=*/true,
       stats_,
       /*ioStatistics=*/nullptr);
 
@@ -747,7 +747,7 @@ TEST_F(CachingDataSourceTest, shorterReadAfterSsdSaveReadsRemotely) {
       std::make_unique<MemorySource>(read_),
       path_,
       cache.get(),
-      true,
+      /*cacheable=*/true,
       stats_,
       /*ioStatistics=*/nullptr);
 
@@ -790,7 +790,7 @@ TEST_F(CachingDataSourceTest, onlyEntriesWithinSsdLimitAreSavedToSsd) {
       std::make_unique<MemorySource>(read_),
       path_,
       cache.get(),
-      true,
+      /*cacheable=*/true,
       stats_,
       /*ioStatistics=*/nullptr);
 
@@ -1042,7 +1042,7 @@ TEST_F(CachingDataSourceTest, synchronousReadsFromSingleThreadCaller) {
         std::make_unique<MemorySource>(read_),
         path_,
         cache_.get(),
-        true,
+        /*cacheable=*/true,
         stats_,
         /*ioStatistics=*/nullptr);
     // Exercise each overload on a cache hit from a single-threaded caller.
