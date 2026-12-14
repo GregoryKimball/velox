@@ -566,18 +566,21 @@ TEST_F(CachingDataSourceTest, missesHitsAndSynchronousOverloads) {
 }
 
 TEST_F(CachingDataSourceTest, cacheOffAndNonCacheableReturnSourceUnchanged) {
-  for (const bool cacheable : {false, true}) {
+  auto expectSourceUnchanged = [&](cache::AsyncDataCache* cache,
+                                   bool cacheable) {
     auto source = std::make_unique<MemorySource>(read_);
     auto* original = source.get();
     auto actual = maybeCacheKvikioDataSource(
         std::move(source),
         path_,
-        cacheable ? nullptr : cache_.get(),
+        cache,
         cacheable,
         /*ioStats=*/nullptr,
         /*ioStatistics=*/nullptr);
     EXPECT_EQ(actual.get(), original);
-  }
+  };
+  expectSourceUnchanged(/*cache=*/nullptr, /*cacheable=*/true);
+  expectSourceUnchanged(cache_.get(), /*cacheable=*/false);
 }
 
 TEST_F(CachingDataSourceTest, hostMissHitAndFileIdentity) {
