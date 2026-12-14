@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/exec/ToCudf.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/AsyncDataCache.h"
@@ -255,6 +256,11 @@ class CachingDataSourceTest : public testing::Test {
     // threads for all tests.
     CudfConfig::getInstance().kvikioCacheCopyThreads = 2;
     setenv("KVIKIO_REMOTE_IO_MAX_CONCURRENT_REQUESTS", "8", 1);
+    registerCudf();
+  }
+
+  static void TearDownTestSuite() {
+    unregisterCudf();
   }
 
   std::unique_ptr<cudf::io::datasource> source(bool cacheable = true) {
@@ -1149,25 +1155,6 @@ TEST_F(CachingDataSourceTest, deviceFutureKeepsSourceAlive) {
   release.set_value();
   EXPECT_EQ(future.get(), 100);
   EXPECT_EQ(fromDevice(dst, 100), read_->data.substr(10, 100));
-}
-
-TEST_F(CachingDataSourceTest, usesTheDestinationStreamsDevice) {
-  int count = 0;
-  CUDF_CUDA_TRY(cudaGetDeviceCount(&count));
-  if (count < 2) {
-    GTEST_SKIP() << "Requires two CUDA devices";
-  }
-  auto input = source();
-  for (int device : {0, 1, 0}) {
-    const rmm::cuda_set_device_raii scope{rmm::cuda_device_id{device}};
-    rmm::cuda_stream stream;
-    rmm::device_buffer destination(
-        100, stream, cudf::get_current_device_resource_ref());
-    auto* dst = static_cast<uint8_t*>(destination.data());
-    EXPECT_EQ(input->device_read_async(0, 100, dst, stream).get(), 100);
-    EXPECT_EQ(fromDevice(dst, 100), std::string(100, 'x'));
-  }
-  EXPECT_EQ(read_->reads, 1);
 }
 
 } // namespace

@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/CacheTTLController.h"
@@ -29,7 +30,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 
-#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <cuda/stream>
@@ -152,8 +152,8 @@ int deviceOf(cuda::stream_ref stream) {
 
 // Blocks until every copy queued on 'stream' has finished. The caller may then
 // use or free the destination.
-void waitForStream(cuda::stream_ref stream, int device) {
-  const rmm::cuda_set_device_raii onDevice{rmm::cuda_device_id{device}};
+void waitForStream(cuda::stream_ref stream) {
+  ensureCudaContextForThread();
   try {
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
   } catch (...) {
@@ -256,7 +256,7 @@ class PinnedBuffer {
     } catch (...) {
       // In a rare case event recording fails, this ensures the copy finishes
       // using the bounce buffer
-      waitForStream(stream, memory_.device);
+      waitForStream(stream);
       throw;
     }
   }
@@ -305,7 +305,7 @@ void PinnedBufferPool::put(Memory memory) {
 void PinnedBufferPool::freeAll() {
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto& [device, memories] : free_) {
-    const rmm::cuda_set_device_raii onDevice{rmm::cuda_device_id{device}};
+    ensureCudaContextForThread();
     while (!memories.empty()) {
       const Memory memory = memories.back();
       memories.pop_back();
@@ -432,7 +432,7 @@ class Reader {
   size_t copyRangeToGpu(
       std::vector<cache::CachePin> pins,
       const DeviceRead& read) {
-    const rmm::cuda_set_device_raii onDevice{rmm::cuda_device_id{read.device}};
+    ensureCudaContextForThread();
     size_t queued = 0;
     try {
       for (auto& pin : pins) {
@@ -448,7 +448,7 @@ class Reader {
       return queued;
     } catch (...) {
       // Wait for the copies already queued before rethrowing.
-      waitForStream(read.stream, read.device);
+      waitForStream(read.stream);
       throw;
     }
   }
@@ -803,7 +803,7 @@ class CachingDataSource final : public cudf::io::datasource {
         std::launch::deferred,
         [copiesQueued = std::move(copiesQueued), read]() mutable {
           const auto bytes = copiesQueued.get();
-          waitForStream(read.stream, read.device);
+          waitForStream(read.stream);
           return bytes;
         });
 
@@ -845,7 +845,7 @@ class CachingDataSource final : public cudf::io::datasource {
     // Runs on the caller's thread, not on the two pools.
     const auto queued =
         reader_->copyRangeToGpu(reader_->cacheRange(offset, bytes), read);
-    waitForStream(read.stream, read.device);
+    waitForStream(read.stream);
     return queued;
   }
 
