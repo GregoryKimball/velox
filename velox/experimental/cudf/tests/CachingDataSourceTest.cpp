@@ -958,6 +958,32 @@ TEST_F(CachingDataSourceTest, cacheCapacityFailureFallsBackWithoutCaching) {
       stats_->stats().at(kCudfKvikioCacheBypassBytes).sum, result->size());
 }
 
+// A held entry cannot be dropped. When held entries leave no room, the piece
+// is read without the cache.
+TEST_F(CachingDataSourceTest, cacheFullOfHeldEntriesFallsBackWithoutCaching) {
+  constexpr size_t kHeldBytes = 12 << 20;
+  constexpr size_t kPieceBytes = 8 << 20;
+  fillPattern(kHeldBytes + kPieceBytes);
+  auto input = source();
+  input->host_read(0, kHeldBytes);
+  StringIdLease file(fileIds(), path_);
+  auto held = cache_->find({file.id(), 0}, nullptr);
+  ASSERT_TRUE(held.has_value());
+  // 12 MiB of the 16 MiB cache are held. Only 4 MiB are free.
+  auto piece = input->host_read(kHeldBytes, kPieceBytes);
+  ASSERT_EQ(piece->size(), kPieceBytes);
+  EXPECT_EQ(
+      std::memcmp(piece->data(), read_->data.data() + kHeldBytes, kPieceBytes),
+      0);
+  // The cache had no room, and the piece was read without it.
+  EXPECT_EQ(stats_->stats().at(kCudfKvikioCacheBypassBytes).sum, kPieceBytes);
+  EXPECT_FALSE(cache_->find({file.id(), kHeldBytes}, nullptr).has_value());
+  // The piece is cached once the entry is released.
+  held.reset();
+  input->host_read(kHeldBytes, kPieceBytes);
+  EXPECT_TRUE(cache_->find({file.id(), kHeldBytes}, nullptr).has_value());
+}
+
 TEST_F(CachingDataSourceTest, concurrentReadersShareOneFill) {
   auto input = source();
   std::promise<void> start;
