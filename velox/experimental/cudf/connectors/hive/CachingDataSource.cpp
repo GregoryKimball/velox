@@ -532,6 +532,11 @@ class Reader {
       pin = std::move(found.value());
     } else {
       // Cache miss.
+      // The piece does not fit in one async data cache entry.
+      if (size > kMaxCacheEntryBytes) {
+        return {};
+      }
+      // The piece does not fit in the async data cache's memory pool.
       if (!fitsInCache(size)) {
         return {};
       }
@@ -554,10 +559,6 @@ class Reader {
   // bytes from KvikIO on a miss. The entry may hold fewer than 'size' bytes.
   // Returns an empty pin when the piece must be read without the cache.
   cache::CachePin cachePiece(size_t offset, size_t size) {
-    // Too big for one async data cache entry.
-    if (size > kMaxCacheEntryBytes) {
-      return {};
-    }
     auto otherReaderFill = folly::SemiFuture<bool>::makeEmpty();
     auto pin = findOrCreateEntry(offset, size, &otherReaderFill);
     // Another read is filling this entry. Wait for it, then look it up again.
@@ -567,8 +568,8 @@ class Reader {
           .wait();
       pin = findOrCreateEntry(offset, size, nullptr);
     }
-    // The async data cache cannot be used for this piece: no room, or the
-    // entry is still being filled after the wait.
+    // The async data cache cannot be used for this piece: too big, no room, or
+    // the entry is still being filled after the wait.
     if (pin.empty()) {
       return pin;
     }
