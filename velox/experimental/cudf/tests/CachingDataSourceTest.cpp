@@ -612,7 +612,7 @@ TEST_F(CachingDataSourceTest, hostMissHitAndFileIdentity) {
 }
 
 // An entry written to the SSD cache and then dropped from RAM is read back
-// from SSD, without a remote read.
+// from the SSD cache, without a KvikIO read.
 TEST_F(CachingDataSourceTest, ramMissReadsFromSsd) {
   // The temp directory may be on tmpfs, which does not support O_DIRECT.
   FLAGS_velox_ssd_odirect = false;
@@ -634,16 +634,18 @@ TEST_F(CachingDataSourceTest, ramMissReadsFromSsd) {
       stats_,
       ioStatistics_);
 
-  // RAM miss, SSD miss: remote read into a new RAM entry.
+  // RAM miss, SSD cache miss.
+  // The bytes come from a KvikIO read into a new RAM entry.
   input->host_read(64, 4096);
 
-  // Write the entry to SSD, then drop it from RAM.
+  // Write the entry to the SSD cache, then drop it from RAM.
   ASSERT_TRUE(cache->ssdCache()->startWrite());
   cache->saveToSsd(/*saveAll=*/true);
   cache->ssdCache()->waitForWriteToFinish();
   cache->clear();
 
-  // RAM miss, SSD hit: the bytes come from SSD, not from a remote read.
+  // RAM miss, SSD cache hit.
+  // The bytes come from the SSD cache, not from a second KvikIO read.
   std::vector<uint8_t> dst(4096);
   EXPECT_EQ(input->host_read(64, dst.size(), dst.data()), dst.size());
   EXPECT_EQ(std::memcmp(dst.data(), read_->data.data() + 64, dst.size()), 0);
@@ -688,9 +690,11 @@ TEST_F(CachingDataSourceTest, failedSsdReadFallsBackToKvikio) {
       stats_,
       /*ioStatistics=*/nullptr);
 
+  // RAM miss, SSD cache miss.
+  // The bytes come from a KvikIO read into a new RAM entry.
   input->host_read(64, 4096);
 
-  // Write the entry to SSD, then drop it from RAM.
+  // Write the entry to the SSD cache, then drop it from RAM.
   ASSERT_TRUE(cache->ssdCache()->startWrite());
   cache->saveToSsd(/*saveAll=*/true);
   cache->ssdCache()->waitForWriteToFinish();
@@ -725,10 +729,10 @@ TEST_F(CachingDataSourceTest, failedSsdReadFallsBackToKvikio) {
   cache->shutdown();
 }
 
-// SsdFile::load() expects the SSD copy and the new RAM entry to have the same
-// size. With checksum read verification on, a debug build fails the read when
-// they differ. A shorter read at the offset of a saved entry is therefore read
-// remotely, not from SSD.
+// SsdFile::load() expects the SSD cache entry and the new RAM entry to have
+// the same size. With checksum read verification on, a debug build fails the
+// read when they differ. A shorter read at the offset of a saved entry is
+// therefore read from KvikIO, not from the SSD cache.
 TEST_F(CachingDataSourceTest, shorterReadAfterSsdSaveReadsRemotely) {
   // The temp directory may be on tmpfs, which does not support O_DIRECT.
   FLAGS_velox_ssd_odirect = false;
@@ -757,14 +761,18 @@ TEST_F(CachingDataSourceTest, shorterReadAfterSsdSaveReadsRemotely) {
       stats_,
       /*ioStatistics=*/nullptr);
 
+  // RAM miss, SSD cache miss.
+  // The bytes come from a KvikIO read into a new RAM entry.
   input->host_read(64, 4096);
 
-  // Write the 4096-byte entry to SSD, then drop it from RAM.
+  // Write the 4096-byte entry to the SSD cache, then drop it from RAM.
   ASSERT_TRUE(cache->ssdCache()->startWrite());
   cache->saveToSsd(/*saveAll=*/true);
   cache->ssdCache()->waitForWriteToFinish();
   cache->clear();
 
+  // RAM miss, SSD cache entry of a different size.
+  // The bytes come from a second KvikIO read.
   std::vector<uint8_t> dst(1024);
   EXPECT_EQ(input->host_read(64, dst.size(), dst.data()), dst.size());
   EXPECT_EQ(std::memcmp(dst.data(), read_->data.data() + 64, dst.size()), 0);
@@ -777,7 +785,7 @@ TEST_F(CachingDataSourceTest, shorterReadAfterSsdSaveReadsRemotely) {
 }
 
 // An SSD cache entry holds at most 8 MiB. An entry of that size may be saved to
-// SSD. A larger entry is not.
+// the SSD cache. A larger entry is not.
 TEST_F(CachingDataSourceTest, onlyEntriesWithinSsdLimitAreSavedToSsd) {
   // The temp directory may be on tmpfs, which does not support O_DIRECT.
   FLAGS_velox_ssd_odirect = false;
