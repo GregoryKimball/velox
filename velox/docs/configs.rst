@@ -1716,6 +1716,10 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, log a reason for falling back to Velox CPU execution, when an operation is not supported in cuDF execution.
+   * - cudf.kvikio_cache_copy_threads
+     - integer
+     - 16
+     - Number of threads that copy KvikIO data from the AsyncDataCache to the GPU. The value must be positive. One thread pool serves the whole process. The value is read once, when the first cached GPU read creates the pool.
    * - cudf.function_engine
      - string
      - presto
@@ -1745,7 +1749,7 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - cudf.hive.use_buffered_input
      - bool
      - true
-     - Whether to use BufferedInput for CudfHiveDataSource (can use AsyncDataCache when HiveConfig file handle cache is enabled).
+     - Whether to use BufferedInput for CudfHiveDataSource (can use AsyncDataCache when HiveConfig file handle cache is enabled). If false, the file is read through KvikIO, which can also use AsyncDataCache when the split is cacheable.
    * - cudf.hive.preload-column-chunks
      - cudf.hive.preload_column_chunks
      - bool
