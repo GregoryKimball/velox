@@ -44,7 +44,8 @@ inline constexpr std::string_view kCudfKvikioCacheMissBytes{
 /// Bytes read from the SSD cache to fill new async data cache entries.
 inline constexpr std::string_view kCudfKvikioCacheSsdBytes{
     "cudfKvikioCacheSsdBytes"};
-/// Bytes read through KvikIO without the async data cache.
+/// Bytes of a cacheable split read through KvikIO because the async data cache
+/// could not be used for them.
 inline constexpr std::string_view kCudfKvikioCacheBypassBytes{
     "cudfKvikioCacheBypassBytes"};
 /// Number of hits on an entry shorter than the rest of the requested range.
