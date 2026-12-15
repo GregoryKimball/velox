@@ -22,10 +22,12 @@
 #include <system_error>
 #include <type_traits>
 
+#include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Doubles.h"
 #include "velox/common/base/Status.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/lib/ToHex.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/type/DecimalArithmetic.h"
 
@@ -82,9 +84,10 @@ struct IntegralRoundFunction {
         return Status::UserError();
       }
       return Status::UserError(
-          "Arithmetic overflow: round({}, {})",
-          static_cast<int64_t>(value),
-          scale);
+                 "Arithmetic overflow: round({}, {})",
+                 static_cast<int64_t>(value),
+                 scale)
+          .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
     }
 
     // Unsigned conversion followed by bit_cast gives Java's two's-complement
@@ -117,7 +120,9 @@ struct AbsFunction {
           if (threadSkipErrorDetails()) {
             return Status::UserError();
           }
-          return Status::UserError("Arithmetic overflow: abs({})", a);
+          return Status::UserError("Arithmetic overflow: abs({})", a)
+              .withErrorCode(
+                  std::string(spark_error_code::kArithmeticOverflow));
         }
         // In ANSI off mode, returns the same negative minimum value.
         result = a;
@@ -150,7 +155,7 @@ struct RemainderFunction {
   call(TInput& result, const TInput a, const TInput n) {
     if (UNLIKELY(n == 0)) {
       if (ansiEnabled_) {
-        VELOX_USER_FAIL("Division by zero");
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
       }
       return false;
     }
@@ -173,7 +178,7 @@ struct RemainderFunction {
   call(TInput& result, const TInput a, const TInput n) {
     if (UNLIKELY(n == 0)) {
       if (ansiEnabled_) {
-        VELOX_USER_FAIL("Division by zero");
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
       }
       return false;
     }
@@ -195,37 +200,41 @@ struct RemainderFunction {
   bool ansiEnabled_ = false;
 };
 
+/// Computes primitive PMOD using the query's ANSI mode at initialization.
 template <typename T>
-struct PModIntFunction {
-  template <typename TInput>
-  FOLLY_ALWAYS_INLINE bool call(TInput& result, const TInput a, const TInput n)
-#if defined(__has_feature)
-#if __has_feature(__address_sanitizer__)
-      __attribute__((__no_sanitize__("signed-integer-overflow")))
-#endif
-#endif
-  {
-    TInput r;
-    bool notNull = RemainderFunction<T>().call(r, a, n);
-    if (!notNull) {
-      return false;
-    }
-
-    result = (r > 0) ? r : (r + n) % n;
-    return true;
-  }
-};
-
-template <typename T>
-struct PModFloatFunction {
+struct PmodFunction : public RemainderFunction<T> {
   template <typename TInput>
   FOLLY_ALWAYS_INLINE bool
-  call(TInput& result, const TInput a, const TInput n) {
-    if (UNLIKELY(n == (TInput)0)) {
+  call(TInput& result, const TInput dividend, const TInput divisor) {
+    TInput remainder;
+    if (!RemainderFunction<T>::call(remainder, dividend, divisor)) {
       return false;
     }
-    TInput r = fmod(a, n);
-    result = (r > 0) ? r : fmod(r + n, n);
+
+    if constexpr (std::is_floating_point_v<TInput>) {
+      if (remainder < 0) {
+        const TInput adjusted = remainder + divisor;
+        result = std::fmod(adjusted, divisor);
+      } else {
+        // Preserve signed zero and NaN.
+        result = remainder;
+      }
+    } else {
+      if (remainder >= 0) {
+        result = remainder;
+        return true;
+      }
+      if constexpr (sizeof(TInput) < sizeof(int32_t)) {
+        // Java promotes byte and short arithmetic to int before narrowing.
+        result = (remainder + divisor) % divisor;
+      } else {
+        // Java int and long addition wraps, including in ANSI PMOD.
+        using Unsigned = std::make_unsigned_t<TInput>;
+        const Unsigned adjusted =
+            static_cast<Unsigned>(remainder) + static_cast<Unsigned>(divisor);
+        result = std::bit_cast<TInput>(adjusted) % divisor;
+      }
+    }
     return true;
   }
 };
@@ -239,11 +248,11 @@ struct UnaryMinusFunction {
       const TInput* /*a*/) {
     VELOX_DCHECK(!inputTypes.empty());
     const auto& inputType = inputTypes.front();
+    isInterval_ =
+        inputType->isIntervalDayTime() || inputType->isIntervalYearMonth();
     // Spark's ANSI interval types always use exact arithmetic, independent of
     // spark.sql.ansi.enabled.
-    failOnError_ = inputType->isIntervalDayTime() ||
-        inputType->isIntervalYearMonth() ||
-        SparkQueryConfig{config}.ansiEnabled();
+    failOnError_ = isInterval_ || SparkQueryConfig{config}.ansiEnabled();
   }
 
   template <typename TInput>
@@ -254,7 +263,13 @@ struct UnaryMinusFunction {
           if (threadSkipErrorDetails()) {
             return Status::UserError();
           }
-          return Status::UserError("Arithmetic overflow: -({})", a);
+          return Status::UserError("Arithmetic overflow: -({})", a)
+              .withErrorCode(
+                  std::string(
+                      isInterval_
+                          ? spark_error_code::
+                                kIntervalArithmeticOverflowWithoutSuggestion
+                          : spark_error_code::kArithmeticOverflow));
         }
         // In non-ANSI mode, return the minimum value unchanged.
         result = a;
@@ -266,6 +281,10 @@ struct UnaryMinusFunction {
   }
 
  private:
+  // True for DAY TO SECOND and YEAR TO MONTH intervals. Their overflow always
+  // fails, and Spark reports it as INTERVAL_ARITHMETIC_OVERFLOW instead of
+  // ARITHMETIC_OVERFLOW.
+  bool isInterval_ = false;
   bool failOnError_ = false;
 };
 
@@ -331,8 +350,8 @@ FOLLY_ALWAYS_INLINE Status doubleToInt64(
     if (threadSkipErrorDetails()) {
       return Status::UserError();
     }
-    return Status::UserError(
-        "Arithmetic overflow: {}({})", functionName, value);
+    return Status::UserError("Arithmetic overflow: {}({})", functionName, value)
+        .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
   }
   result = safeDoubleToInt64(value);
   return Status::OK();
@@ -702,9 +721,12 @@ struct WidthBucketFunction {
         return numBuckets + 1;
       }
     }
-    return static_cast<int64_t>(
-               (numBuckets * (value - bound1) / (bound2 - bound1))) +
-        1;
+    int64_t bucket;
+    addWithOverflow(
+        safeDoubleToInt64(numBuckets * (value - bound1) / (bound2 - bound1)),
+        int64_t{1},
+        &bucket);
+    return bucket;
   }
 };
 
@@ -853,7 +875,7 @@ template <typename TExec>
 struct CheckedDivideFunction {
   template <typename T>
   FOLLY_ALWAYS_INLINE Status call(T& result, const T& a, const T& b) {
-    VELOX_USER_RETURN_EQ(b, 0, "division by zero");
+    SPARK_USER_RETURN_EQ(kDivideByZero, b, 0, "division by zero");
     if constexpr (std::is_integral_v<T>) {
       VELOX_USER_RETURN(
           a == std::numeric_limits<T>::min() && b == -1,

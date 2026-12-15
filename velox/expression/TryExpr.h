@@ -65,6 +65,13 @@ class TryCallToSpecialForm : public FunctionCallToSpecialForm {
       std::vector<ExprPtr>&& compiledChildren,
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
+
+  VectorFunctionMetadata metadata() const override {
+    return VectorFunctionMetadata{};
+  }
+
+  /// Returns the complete list: one argument of any type, whose type it keeps.
+  SpecialFormSignatures signatures() const override;
 };
 
 } // namespace facebook::velox::exec

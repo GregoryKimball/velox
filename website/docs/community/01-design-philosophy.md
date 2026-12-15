@@ -68,15 +68,15 @@ mission, a few overarching principles and values are highlighted below.
 
 * **Readability.** As a library, Velox coding is optimized for the reader, not
   the writer. We appropriately add comments to our code, document APIs, and
-  produce [documentation](https://facebookincubator.github.io/velox/) about the
+  produce [documentation](https://velox-lib.io/docs/) about the
   main library components. It might take longer to write, but eases maintenance
   and other enhancements in the long run.
 
 * **Code consistency.** The Velox codebase favors consistency over personal
   preference. When contributing code, first review and follow the
-  [CONTRIBUTING.md](https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md)
+  [CONTRIBUTING.md](https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md)
   guidelines, and strictly adhere to our
-  [CODING_STYLE.md](https://github.com/facebookincubator/velox/blob/main/CODING_STYLE.md)
+  [CODING_STYLE.md](https://github.com/velox-foundation/velox/blob/main/CODING_STYLE.md)
   document.
 
 * **Data-driven.** As an execution engine, there is a large number of

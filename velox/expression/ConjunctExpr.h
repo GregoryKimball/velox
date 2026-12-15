@@ -126,6 +126,15 @@ class ConjunctCallToSpecialForm : public FunctionCallToSpecialForm {
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
 
+  VectorFunctionMetadata metadata() const override {
+    return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
+  }
+
+  /// Returns the signature for one or more booleans, for both 'and' and 'or'.
+  /// The list is partial: UNKNOWN arguments, such as null literals, are also
+  /// accepted.
+  SpecialFormSignatures signatures() const override;
+
  private:
   const bool isAnd_;
 };

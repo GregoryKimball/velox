@@ -58,6 +58,13 @@ class AssertQueryBuilder {
     return *this;
   }
 
+  /// Sets the task's output transport options. See
+  /// core::PlanFragment::outputTransportOptions.
+  AssertQueryBuilder& outputTransportOptions(std::string options) {
+    params_.outputTransportOptions = std::move(options);
+    return *this;
+  }
+
   /// Sets a callback invoked with the Task after it is created but before it is
   /// started, allowing tests to tweak runtime task state.
   AssertQueryBuilder& beforeTaskStart(std::function<void(Task&)> callback) {
@@ -143,6 +150,12 @@ class AssertQueryBuilder {
   /// Options for running FixedPointNode loops.
   AssertQueryBuilder& fixedPointOptions(const FixedPointOptions* options) {
     params_.fixedPointOptions = options;
+    return *this;
+  }
+
+  /// Receives the partial aggregates of each ObserveNode in the plan.
+  AssertQueryBuilder& onObserved(Task::ObservedCallback callback) {
+    params_.onObserved = std::move(callback);
     return *this;
   }
 

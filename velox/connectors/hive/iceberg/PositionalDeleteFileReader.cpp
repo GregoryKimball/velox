@@ -82,7 +82,7 @@ PositionalDeleteFileReader::PositionalDeleteFileReader(
 
   // Create the Reader and RowReader
 
-  dwio::common::ReaderOptions deleteReaderOpts(pool_);
+  dwio::common::ReaderOptions deleteReaderOpts(pool_, scanSpec);
   // TODO: Use separate IoStatistics for data and metadata.
   deleteReaderOpts.setDataIoStats(ioStatistics_);
   deleteReaderOpts.setMetadataIoStats(ioStatistics_);
@@ -100,6 +100,7 @@ PositionalDeleteFileReader::PositionalDeleteFileReader(
       .tokenProvider = connectorQueryCtx_->fsTokenProvider()};
   FileProperties fileProperties;
   fileProperties.fileReadOps = fileReadOps;
+  fileProperties.cancellationToken = connectorQueryCtx_->cancellationToken();
   auto deleteFileHandleCachePtr =
       fileHandleFactory_->generate(fileHandleKey, &fileProperties);
   auto deleteFileInput = connector::BufferedInputBuilder::getInstance()->create(
@@ -133,7 +134,6 @@ PositionalDeleteFileReader::PositionalDeleteFileReader(
       nullptr,
       nullptr,
       deleteSplit_,
-      scanSpec,
       nullptr,
       deleteFileSchema,
       nullptr,

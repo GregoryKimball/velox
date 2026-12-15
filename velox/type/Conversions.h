@@ -48,7 +48,7 @@ struct SparkCastPolicy {
   static constexpr bool throwOnUnicode = false;
 };
 
-struct SparkTryCastPolicy {
+struct SparkAnsiCastPolicy {
   static constexpr bool truncate = false;
   static constexpr bool legacyCast = false;
   static constexpr bool throwOnUnicode = false;
@@ -92,7 +92,7 @@ Expected<bool> castToBoolean(const char* data, size_t len) {
     }
     if constexpr (
         std::is_same_v<TPolicy, SparkCastPolicy> ||
-        std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+        std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
       if (character == 'Y') {
         return true;
       }
@@ -116,7 +116,7 @@ Expected<bool> castToBoolean(const char* data, size_t len) {
 
   if constexpr (
       std::is_same_v<TPolicy, SparkCastPolicy> ||
-      std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+      std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
     // Case-insensitive 'yes'.
     if ((len == 3) && (TU(data[0]) == 'Y') && (TU(data[1]) == 'E') &&
         (TU(data[2]) == 'S')) {
@@ -185,25 +185,13 @@ struct Converter<TypeKind::BOOLEAN, void, TPolicy> {
   }
 
   static Expected<T> tryCast(const float& v) {
-    if constexpr (TPolicy::truncate) {
-      if (std::isnan(v)) {
-        return false;
-      }
-      return v != 0;
-    } else {
-      return detail::callFollyTo<T>(v);
-    }
+    // NaN is not equal to 0, so it becomes true.
+    return v != 0;
   }
 
   static Expected<T> tryCast(const double& v) {
-    if constexpr (TPolicy::truncate) {
-      if (std::isnan(v)) {
-        return false;
-      }
-      return v != 0;
-    } else {
-      return detail::callFollyTo<T>(v);
-    }
+    // NaN is not equal to 0, so it becomes true.
+    return v != 0;
   }
 
   static Expected<T> tryCast(const int8_t& v) {
@@ -452,7 +440,7 @@ struct Converter<
   //
   // - Non-ANSI (TPolicy::truncate): out-of-range inputs saturate to the target
   //   type's min/max and NaN becomes 0, matching Spark's non-ANSI behavior.
-  // - ANSI cast / try_cast (SparkTryCastPolicy): the truncated value is
+  // - ANSI cast / try_cast (SparkAnsiCastPolicy): the truncated value is
   //   range-checked; out-of-range inputs return a UserError, which the cast
   //   framework surfaces as a throw for ANSI CAST and NULL for TRY_CAST.
   //   Spark compares the truncated value against the double-rounded limit, so a
@@ -481,7 +469,7 @@ struct Converter<
         return folly::makeUnexpected(
             Status::UserError("Cannot cast NaN to an integral value."));
       }
-      if constexpr (std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+      if constexpr (std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
         // int128_t is only used by Spark for decimals, which are handled by the
         // dedicated decimal cast path, so it never reaches this branch.
         if constexpr (std::is_same_v<T, int128_t>) {
@@ -556,7 +544,7 @@ struct Converter<
     // including try_cast. It rounds to the nearest float: values at least half
     // an ulp beyond FLT_MAX become +/-Infinity, closer ones round to FLT_MAX.
     if constexpr (
-        TPolicy::truncate || std::is_same_v<TPolicy, SparkTryCastPolicy>) {
+        TPolicy::truncate || std::is_same_v<TPolicy, SparkAnsiCastPolicy>) {
       return T(v);
     } else {
       return tryCast<double>(v);
@@ -606,6 +594,15 @@ struct Converter<TypeKind::VARBINARY, void, TPolicy> {
   }
 };
 
+/// Returns a finite non-zero 'value' in the computerized scientific notation
+/// of Java's Double.toString and Float.toString, e.g. '1.03220576E9' or
+/// '-1.0E-5'. Uses the shortest decimal that rounds to 'value'. Like Java, if
+/// that decimal has a single digit, uses the closest decimal with two digits
+/// instead, e.g. '4.9E-324' rather than '5.0E-324' for the smallest positive
+/// double.
+std::string toScientificNotation(float value);
+std::string toScientificNotation(double value);
+
 /// To VARCHAR converter.
 template <typename TPolicy>
 struct Converter<TypeKind::VARCHAR, void, TPolicy> {
@@ -618,9 +615,9 @@ struct Converter<TypeKind::VARCHAR, void, TPolicy> {
         return str;
       }
 
-      // Implementation below is close to String.of(double) of Java. For
-      // example, for some rare cases the result differs in precision by
-      // the least significant bit.
+      // Implementation below matches Double.toString and Float.toString of
+      // Java 19 and later. Earlier Java versions sometimes use more digits
+      // than needed, e.g. 9.999999999999999E22 for 1.0E23 (JDK-4511638).
       if (std::isinf(val) || std::isnan(val)) [[unlikely]] {
         return folly::to<std::string>(val);
       }
@@ -630,16 +627,7 @@ struct Converter<TypeKind::VARCHAR, void, TPolicy> {
         normalizeStandardNotation(str);
         return str;
       }
-      // Precision of float is at most 8 significant decimal digits. Precision
-      // of double is at most 17 significant decimal digits.
-      std::string str;
-      if constexpr (std::is_same_v<T, float>) {
-        str = fmt::format(FMT_COMPILE("{:.7E}"), val);
-      } else {
-        str = fmt::format(FMT_COMPILE("{:.16E}"), val);
-      }
-      normalizeScientificNotation(str);
-      return str;
+      return toScientificNotation(val);
     }
 
     return folly::to<std::string>(val);
@@ -667,47 +655,6 @@ struct Converter<TypeKind::VARCHAR, void, TPolicy> {
         str.find(".") == std::string::npos && isdigit(str[str.length() - 1])) {
       str += ".0";
     }
-  }
-
-  /// Normalize the given floating-point scientific notation string in place, by
-  /// removing the trailing 0s of the coefficient as well as the leading '+' and
-  /// 0s of the exponent. For example, for the given string '3.0000000E+005',
-  /// replace it with '3.0E5'. For '-1.2340000E-010', replace it with
-  /// '-1.234E-10'.
-  static void normalizeScientificNotation(std::string& str) {
-    size_t idxE = str.find('E');
-    VELOX_DCHECK_NE(
-        idxE,
-        std::string::npos,
-        "Expect a character 'E' in scientific notation.");
-
-    int endCoef = idxE - 1;
-    while (endCoef >= 0 && str[endCoef] == '0') {
-      --endCoef;
-    }
-    VELOX_DCHECK_GT(endCoef, 0, "Coefficient should not be all zeros.");
-
-    int pos = endCoef + 1;
-    if (str[endCoef] == '.') {
-      pos++;
-    }
-    str[pos++] = 'E';
-
-    size_t startExp = idxE + 1;
-    if (str[startExp] == '-') {
-      str[pos++] = '-';
-      startExp++;
-    }
-    while (startExp < str.length() &&
-           (str[startExp] == '0' || str[startExp] == '+')) {
-      startExp++;
-    }
-    VELOX_DCHECK_LT(
-        startExp, str.length(), "Exponent should not be all zeros.");
-    str.replace(pos, str.length() - startExp, str, startExp);
-    pos += str.length() - startExp;
-
-    str.resize(pos);
   }
 };
 

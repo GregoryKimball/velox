@@ -17,12 +17,14 @@ add_executable(
   ArithmeticTest.cpp
   ArrayAppendTest.cpp
   ArrayConcatTest.cpp
+  ArrayContainsTest.cpp
   ArrayFlattenTest.cpp
   ArrayGetTest.cpp
   ArrayInsertTest.cpp
   ArrayMaxTest.cpp
   ArrayMinTest.cpp
   ArrayPrependTest.cpp
+  ArrayRemoveTest.cpp
   ArraySortTest.cpp
   ArrayShuffleTest.cpp
   ArrayUnionTest.cpp
@@ -63,12 +65,14 @@ add_executable(
   LastWinTest.cpp
   LeastGreatestTest.cpp
   LuhnCheckTest.cpp
+  Main.cpp
   MakeDecimalTest.cpp
   MakeTimestampTest.cpp
   MapConcatTest.cpp
   MapFromArraysTest.cpp
   MapFromEntriesTest.cpp
   MapTest.cpp
+  MapZipWithTest.cpp
   MaskTest.cpp
   MightContainTest.cpp
   MonotonicallyIncreasingIdTest.cpp
@@ -90,6 +94,7 @@ add_executable(
   SplitTest.cpp
   StringTest.cpp
   StringToMapTest.cpp
+  SubfieldFilterParserTest.cpp
   ToJsonTest.cpp
   ToPrettyStringTest.cpp
   TransformKeysTest.cpp
@@ -115,7 +120,6 @@ target_link_libraries(
   velox_expression_fuzzer
   fmt::fmt
   GTest::gtest
-  GTest::gtest_main
   GTest::gmock
 )
 

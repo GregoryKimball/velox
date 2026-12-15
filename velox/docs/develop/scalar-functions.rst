@@ -476,6 +476,20 @@ MAP         Map<K,V>
 ROW         Row<T1, T2, T3,...>
 ==========  =====================
 
+To name the fields of a ROW, register it with ``Field<"name", T>``. For
+example, bing_tile_coordinates returns a row with fields x and y:
+
+.. code-block:: c++
+
+    registerFunction<
+        BingTileCoordinatesFunction,
+        Row<Field<"x", int32_t>, Field<"y", int32_t>>,
+        BingTile>({"bing_tile_coordinates"});
+
+The function's ``call`` writes ``out_type<Row<int32_t, int32_t>>``. A ROW
+nested in another type, such as ``Array<Row<...>>``, needs its field names in
+``call`` too: declare the type once with ``Field`` and use it in both places.
+
 For example, to register array_min function for string inputs:
 
 .. code-block:: c++
@@ -516,6 +530,9 @@ For example, to specify rand signature with a constant seed argument:
 .. code-block:: c++
 
     registerFunction<RandFunction, double, Constant<int32_t>>({"rand"});
+
+The expression compiler rejects calls that pass a non-constant value for such
+an argument, so the function does not need to check it.
 
 Variadic Arguments
 ^^^^^^^^^^^^^^^^^^
@@ -976,6 +993,11 @@ once and reuse it for all the batches of data.
     using VectorFunctionFactory = std::function<std::shared_ptr<VectorFunction>(
         const std::string& name,
         const std::vector<VectorFunctionArg>& inputArgs)>;
+
+A signature can require an argument to be constant by declaring it with
+constantArgumentType() instead of argumentType(). The expression compiler
+rejects calls that pass a non-constant value for such an argument before it
+calls the factory, so the factory always receives the constant value.
 
 .. _function-signature:
 

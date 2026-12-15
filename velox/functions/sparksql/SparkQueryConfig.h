@@ -115,15 +115,21 @@ class SparkQueryConfig {
       4'000'000L,
       "Maximum number of items for the Spark bloom filter.")
 
-  /// Current Spark partition id for the running task. Typically set by the
-  /// caller before task execution; defaults to 0.
+  /// Spark partition id of the running task, set by the caller. See
+  /// partitionId().
   VELOX_SPARK_CONFIG(
       kPartitionId,
-      partitionId,
+      configuredPartitionId,
       "partition_id",
       int32_t,
       0,
-      "Current Spark partition id for the running task. Defaults to 0.")
+      "Spark partition id of the running task. In a task with a unique id, "
+      "functions use the driver unique id instead. Defaults to 0.")
+
+  /// Returns the Spark partition id: during expression compilation, the
+  /// driver unique id of core::ExprCompilationContext, if set; otherwise
+  /// configuredPartitionId().
+  int32_t partitionId() const;
 
   /// If true, simple date formatter is used for time formatting and parsing.
   VELOX_SPARK_CONFIG(
@@ -188,6 +194,19 @@ class SparkQueryConfig {
       bool,
       false,
       "Enable high precision casts from DECIMAL to REAL/DOUBLE.")
+
+  /// If true, map, map_from_arrays, map_from_entries and transform_keys keep
+  /// -0.0 and 0.0 as distinct map keys. If false, they normalize the top-level
+  /// REAL and DOUBLE keys before they deduplicate them. All NaN keys are one
+  /// key either way. Corresponds to Spark's
+  /// spark.sql.legacy.disableMapKeyNormalization.
+  VELOX_SPARK_CONFIG(
+      kLegacyDisableMapKeyNormalization,
+      legacyDisableMapKeyNormalization,
+      "legacy_disable_map_key_normalization",
+      bool,
+      false,
+      "Keep -0.0 and 0.0 as distinct map keys.")
 
   /// Returns all registered Spark config properties. Property names are
   /// unqualified (no "spark." prefix).

@@ -25,7 +25,7 @@
 
 #include <folly/container/F14Map.h>
 
-#include <aten/src/ATen/core/function_schema.h>
+#include <ATen/core/function_schema.h>
 #include <torch/nativert/executor/OpKernel.h>
 #include <torch/nativert/graph/Graph.h>
 
@@ -127,6 +127,11 @@ enum class StandaloneShortcut {
   kExpand,
   kSymSize,
   kSymNumel,
+  // squeeze.default: drops every dim of extent 1.
+  kSqueeze,
+  // t.default: swaps dims 0 and 1 of a 2-d tensor.
+  kT,
+  kDiagonal,
   // A new_* factory with a constant size of zero elements: an empty tensor
   // with no kernel and no storage.
   kEmptyFactory,

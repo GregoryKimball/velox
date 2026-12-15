@@ -551,6 +551,15 @@ class VectorTestBase {
     return vectorMaker_.nestedArrayVectorFromJson<T>(jsonArrays, arrayType);
   }
 
+  /// Creates a RowVector from a list of JSON arrays, one per row. See
+  /// VectorMaker::rowVectorFromJson.
+  template <typename... T>
+  RowVectorPtr makeRowVectorFromJson(
+      const std::vector<std::string>& jsonRows,
+      const RowTypePtr& rowType = nullptr) {
+    return vectorMaker_.rowVectorFromJson<T...>(jsonRows, rowType);
+  }
+
   template <typename T>
   ArrayVectorPtr makeArrayVector(
       vector_size_t size,
@@ -756,6 +765,13 @@ class VectorTestBase {
   VectorPtr makeNullConstant(TypeKind typeKind, vector_size_t size) {
     return BaseVector::createNullConstant(
         createType(typeKind, {}), size, pool());
+  }
+
+  /// Creates a constant vector of 'size' NULLs of 'type'. Use this overload
+  /// for types that a TypeKind does not fully describe, such as DECIMAL(38, 2)
+  /// or DATE.
+  VectorPtr makeNullConstant(const TypePtr& type, vector_size_t size) {
+    return BaseVector::createNullConstant(type, size, pool());
   }
 
   BufferPtr makeIndices(

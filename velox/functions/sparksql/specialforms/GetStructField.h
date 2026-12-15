@@ -37,6 +37,15 @@ class GetStructFieldCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
 
+  exec::VectorFunctionMetadata metadata() const override {
+    return exec::VectorFunctionMetadata{};
+  }
+
+  /// Returns an empty list: the caller sets the result type.
+  exec::SpecialFormSignatures signatures() const override {
+    return {};
+  }
+
   static constexpr const char* kGetStructField = "get_struct_field";
 };
 

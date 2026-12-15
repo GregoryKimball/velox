@@ -53,9 +53,20 @@ General Aggregate Functions
     When all inputs are nulls, the intermediate result is ROW(0, 0),
     and the final result is null.
 
-.. spark:function:: bit_xor(x) -> bigint
+.. spark:function:: bit_and(x) -> [same as x]
+
+    Returns the bitwise AND of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
+
+.. spark:function:: bit_or(x) -> [same as x]
+
+    Returns the bitwise OR of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
+
+.. spark:function:: bit_xor(x) -> [same as x]
 
     Returns the bitwise XOR of all non-null input values, or null if none.
+    Supported types are TINYINT, SMALLINT, INTEGER and BIGINT.
 
 .. spark:function:: bitmap_construct_agg(position) -> varbinary
 
@@ -146,12 +157,16 @@ General Aggregate Functions
 .. spark:function:: corr(x, y) -> double
 
     Returns Pearson coefficient of correlation between a set of number pairs. When the count of pairs is
-    greater than or equal to 2, a non-null output will be generated.
+    greater than or equal to 2, a non-null output will be generated unless ``x`` or ``y`` has zero variance,
+    in which case NULL is returned. This matches Spark 4.3 and later; Spark 4.2 and earlier return NaN
+    when one of them has zero variance and the other contains NaN or infinity.
 
 .. spark:function:: covar_samp(x, y) -> double
 
     Returns the sample covariance of a set of number pairs. When the count of pairs is
-    greater than or equal to 2, a non-null output will be generated.
+    greater than or equal to 2, a non-null output will be generated. When ``x`` or ``y`` contains
+    infinity, the result can be infinity or NaN, depending on the order of the input rows. This
+    matches Spark 4.3 and later; Spark 4.2 and earlier return NaN for these inputs.
 
 .. spark:function:: first(x) -> x
 

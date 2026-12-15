@@ -22,7 +22,9 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/vector/FlatMapVector.h"
 
 #include "folly/synchronization/EventCount.h"
 
@@ -370,10 +372,8 @@ class MergeJoinTest : public HiveConnectorTestBase {
   void testJoinTwoKeysWithNulls(
       RowVectorPtr& leftVectors,
       RowVectorPtr& rightVectors) {
-    auto leftFile = writeToFile(leftVectors);
-    createDuckDbTable("t", {leftVectors});
-    auto rightFile = writeToFile(rightVectors);
-    createDuckDbTable("u", {rightVectors});
+    auto leftFile = writeToFileAndDuckDb("t", leftVectors);
+    auto rightFile = writeToFileAndDuckDb("u", rightVectors);
 
     auto joinTypes = {
         core::JoinType::kInner,
@@ -446,6 +446,104 @@ class MergeJoinTest : public HiveConnectorTestBase {
     }
   }
 };
+
+TEST_F(MergeJoinTest, filterMissOnConstantColumn) {
+  auto left = makeRowVector(
+      {"t0", "t1"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({10})});
+  auto expected = makeRowVector(
+      {"t0", "t1", "u1"},
+      {makeFlatVector<int64_t>({1}),
+       makeFlatVector<int64_t>({10}),
+       makeNullableFlatVector<int64_t>({std::nullopt})});
+
+  auto run = [&](const VectorPtr& rightPayload) {
+    auto right = makeRowVector(
+        {"u0", "u1"}, {makeFlatVector<int64_t>({1}), rightPayload});
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({left})
+            .mergeJoin(
+                {"t0"},
+                {"u0"},
+                PlanBuilder(planNodeIdGenerator).values({right}).planNode(),
+                "t1 < u1",
+                {"t0", "t1", "u1"},
+                core::JoinType::kLeft)
+            .planNode();
+    AssertQueryBuilder(plan).assertResults(expected);
+  };
+
+  // A rejected key match must produce NULL regardless of the input encoding.
+  run(makeFlatVector<int64_t>({5}));
+  run(makeConstant<int64_t>(5, 1));
+}
+
+TEST_F(MergeJoinTest, filterMissOnConstantPayload) {
+  const auto test = [&](auto value) {
+    using T = decltype(value);
+    for (auto joinType :
+         {core::JoinType::kLeft,
+          core::JoinType::kRight,
+          core::JoinType::kFull}) {
+      SCOPED_TRACE(fmt::format("join type {}", static_cast<int>(joinType)));
+      auto leftPayload = makeConstant<T>(value, 3);
+      auto rightPayload = makeConstant<T>(value, 3);
+      auto left = makeRowVector(
+          {"t0", "t1", "t2"},
+          {makeFlatVector<int64_t>({1, 2, 3}),
+           makeFlatVector<int64_t>({1, 10, 1}),
+           leftPayload});
+      auto right = makeRowVector(
+          {"u0", "u1", "u2"},
+          {makeFlatVector<int64_t>({1, 2, 3}),
+           makeConstant<int64_t>(5, 3),
+           rightPayload});
+      PlanBuilder builder;
+      auto plan = builder.values({left})
+                      .mergeJoin(
+                          {"t0"},
+                          {"u0"},
+                          builder.newPlan().values({right}).planNode(),
+                          "t1 < u1",
+                          {"t0", "t2", "u0", "u2"},
+                          joinType)
+                      .planNode();
+      std::vector<std::optional<int64_t>> leftKeys{1, 2, 3};
+      std::vector<std::optional<int64_t>> rightKeys{1, 2, 3};
+      std::vector<std::optional<T>> leftValues{value, value, value};
+      std::vector<std::optional<T>> rightValues{value, value, value};
+      if (joinType == core::JoinType::kRight) {
+        leftKeys[1] = std::nullopt;
+        leftValues[1] = std::nullopt;
+      } else {
+        rightKeys[1] = std::nullopt;
+        rightValues[1] = std::nullopt;
+      }
+      if (joinType == core::JoinType::kFull) {
+        leftKeys.push_back(std::nullopt);
+        leftValues.push_back(std::nullopt);
+        rightKeys.push_back(2);
+        rightValues.push_back(value);
+      }
+      auto expected = makeRowVector(
+          {"t0", "t2", "u0", "u2"},
+          {makeNullableFlatVector<int64_t>(leftKeys),
+           makeNullableFlatVector<T>(leftValues),
+           makeNullableFlatVector<int64_t>(rightKeys),
+           makeNullableFlatVector<T>(rightValues)});
+      AssertQueryBuilder(plan).assertResults(expected);
+      // Output nulls must not mutate the reused input constants.
+      EXPECT_FALSE(leftPayload->mayHaveNulls());
+      EXPECT_FALSE(rightPayload->mayHaveNulls());
+      AssertQueryBuilder(plan).assertResults(expected);
+    }
+  };
+  test(int64_t{42});
+  const std::string text(256, 'x');
+  test(StringView(text));
+}
 
 TEST_F(MergeJoinTest, oneToOneAllMatch) {
   testJoin<int32_t>([](auto row) { return row; }, [](auto row) { return row; });
@@ -956,11 +1054,9 @@ TEST_F(MergeJoinTest, lazyVectors) {
           makeFlatVector<int64_t>(10'000, [](auto row) { return row % 31; }),
       });
 
-  auto leftFile = writeToFile(leftVectors);
-  createDuckDbTable("t", {leftVectors});
+  auto leftFile = writeToFileAndDuckDb("t", leftVectors);
 
-  auto rightFile = writeToFile(rightVectors);
-  createDuckDbTable("u", {rightVectors});
+  auto rightFile = writeToFileAndDuckDb("u", rightVectors);
 
   auto joinTypes = {
       core::JoinType::kInner,
@@ -2295,11 +2391,9 @@ TEST_F(MergeJoinTest, barrier) {
       {makeFlatVector<int32_t>(1'024, [](auto row) { return row / 6; }),
        makeFlatVector<int32_t>(1'024, [](auto row) { return row; })});
 
-  auto leftFile = writeToFile(left);
-  auto rightFile = writeToFile(right);
+  auto leftFile = writeToFileAndDuckDb("t", left);
+  auto rightFile = writeToFileAndDuckDb("u", right);
 
-  createDuckDbTable("t", {left});
-  createDuckDbTable("u", {right});
   struct {
     bool hasBarrier;
     bool serialExecution;
@@ -3094,4 +3188,366 @@ TEST_F(MergeJoinTest, flatMapVectorLeftJoin) {
   ASSERT_EQ(
       results[0]->childAt(2)->wrappedVector()->encoding(),
       VectorEncoding::Simple::FLAT_MAP);
+}
+
+// The filter reads a flat map column that is not projected, so its filter
+// input column starts as a regular map and becomes a flat map when the copied
+// rows are flushed.
+TEST_F(MergeJoinTest, flatMapVectorFilterOnlyColumn) {
+  auto left = makeRowVector(
+      {"t_c0", "t_c1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3}),
+          makeFlatMapVector<int64_t, int64_t>({
+              {{1, 10}, {2, 20}},
+              {{1, 30}},
+              {{2, 50}},
+          }),
+      });
+  auto right = makeRowVector(
+      {"u_c0", "u_c1"},
+      {
+          makeFlatVector<int64_t>({1, 2, 3}),
+          makeFlatMapVector<int64_t, int64_t>({
+              {{1, 200}},
+              {{3, 300}},
+              {{1, 100}, {2, 500}},
+          }),
+      });
+
+  PlanBuilder builder;
+  auto plan = builder.values({left})
+                  .mergeJoin(
+                      {"t_c0"},
+                      {"u_c0"},
+                      builder.newPlan().values({right}).planNode(),
+                      "element_at(u_c1, 1) > 150",
+                      {"t_c0", "t_c1"},
+                      core::JoinType::kInner)
+                  .planNode();
+
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>({1}),
+      makeFlatMapVector<int64_t, int64_t>({{{1, 10}, {2, 20}}}),
+  });
+  facebook::velox::test::assertEqualVectors(
+      expected, AssertQueryBuilder(plan).copyResults(pool()));
+
+  // One row per output batch, so the filter input column is reused across
+  // batches whose rows hold different keys.
+  facebook::velox::test::assertEqualVectors(
+      expected,
+      AssertQueryBuilder(plan)
+          .config(core::QueryConfig::kPreferredOutputBatchRows, "1")
+          .config(core::QueryConfig::kMaxOutputBatchRows, "1")
+          .copyResults(pool()));
+}
+
+// Right side key groups span several batches, so the right side output is
+// copied row by row into flat output columns; other output batches start
+// without a left or right side batch. All must keep flat maps flat.
+TEST_F(MergeJoinTest, flatMapVectorAcrossBatches) {
+  using Entries = std::vector<std::pair<int32_t, std::optional<int64_t>>>;
+  auto makeBatches = [&](std::string_view prefix,
+                         const std::vector<std::vector<int64_t>>& keyBatches) {
+    std::vector<RowVectorPtr> maps;
+    std::vector<RowVectorPtr> flatMaps;
+    int32_t batch{0};
+    for (const auto& keyBatch : keyBatches) {
+      std::vector<std::optional<Entries>> entries;
+      for (vector_size_t row = 0; row < keyBatch.size(); ++row) {
+        if (row % 5 == 2) {
+          entries.emplace_back(std::nullopt);
+          continue;
+        }
+        Entries rowEntries;
+        for (int32_t key = batch; key < batch + 3; ++key) {
+          if ((row + key) % 2 == 0) {
+            rowEntries.emplace_back(
+                key,
+                row % 3 == 0
+                    ? std::nullopt
+                    : std::optional<int64_t>(keyBatch[row] * 10 + key));
+          }
+        }
+        entries.emplace_back(std::move(rowEntries));
+      }
+      auto keys = makeFlatVector<int64_t>(keyBatch);
+      auto map = makeNullableMapVector<int32_t, int64_t>(entries);
+      const std::vector<std::string> names = {
+          fmt::format("{}0", prefix), fmt::format("{}1", prefix)};
+      maps.push_back(makeRowVector(names, {keys, map}));
+      flatMaps.push_back(makeRowVector(
+          names, {keys, facebook::velox::test::withFlatMapBase(map)}));
+      ++batch;
+    }
+    return std::make_pair(maps, flatMaps);
+  };
+  const auto [leftMaps, leftFlatMaps] =
+      makeBatches("t", {{0, 1, 1, 2}, {3, 5, 5, 6}, {7, 9}});
+  const auto [rightMaps, rightFlatMaps] =
+      makeBatches("u", {{1, 1, 1}, {1, 2, 2}, {4, 5, 5}, {5, 8, 9}, {9}});
+
+  auto makePlan = [&](const std::vector<RowVectorPtr>& left,
+                      const std::vector<RowVectorPtr>& right,
+                      core::JoinType joinType) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    return PlanBuilder(planNodeIdGenerator)
+        .values(left)
+        .mergeJoin(
+            {"t0"},
+            {"u0"},
+            PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+            "",
+            {"t0", "t1", "u0", "u1"},
+            joinType)
+        .planNode();
+  };
+
+  for (auto joinType :
+       {core::JoinType::kInner,
+        core::JoinType::kLeft,
+        core::JoinType::kRight,
+        core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    CursorParameters params;
+    params.queryConfigs = {
+        {core::QueryConfig::kPreferredOutputBatchRows, "4"},
+        {core::QueryConfig::kMaxOutputBatchRows, "4"},
+    };
+    assertFlatMapResults(
+        params,
+        makePlan(leftMaps, rightMaps, joinType),
+        makePlan(leftFlatMaps, rightFlatMaps, joinType),
+        {1, 3});
+  }
+}
+
+DEBUG_ONLY_TEST_F(MergeJoinTest, flatMapVectorReleasesRightBatches) {
+  constexpr int32_t kNumRightBatches{8};
+  auto left = makeRowVector(
+      {"t0"}, {makeFlatVector<int64_t>(kNumRightBatches, [](auto row) {
+        return row;
+      })});
+  std::vector<RowVectorPtr> right;
+  for (int32_t batch = 0; batch < kNumRightBatches; ++batch) {
+    right.push_back(makeRowVector(
+        {"u0", "u1"},
+        {
+            makeFlatVector<int64_t>({batch}),
+            makeFlatMapVector<int64_t, int64_t>({{{batch, batch * 10}}}),
+        }));
+  }
+
+  for (auto joinType :
+       {core::JoinType::kInner, core::JoinType::kLeft, core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({left})
+            .mergeJoin(
+                {"t0"},
+                {"u0"},
+                PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                "",
+                {"t0", "u1"},
+                joinType)
+            .planNode();
+
+    int32_t maxPinned{0};
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Driver::runInternal::getOutput",
+        std::function<void(Operator*)>([&](Operator* op) {
+          if (op->operatorType() != "MergeJoin") {
+            return;
+          }
+          int32_t numPinned{0};
+          for (const auto& batch : right) {
+            if (batch->childAt(1).use_count() > 1) {
+              ++numPinned;
+            }
+          }
+          maxPinned = std::max(maxPinned, numPinned);
+        }));
+
+    auto results =
+        AssertQueryBuilder(plan)
+            .config(core::QueryConfig::kPreferredOutputBatchRows, "100")
+            .config(core::QueryConfig::kMaxOutputBatchRows, "100")
+            .copyResults(pool());
+    ASSERT_EQ(results->size(), kNumRightBatches);
+    ASSERT_LE(maxPinned, 1);
+  }
+}
+
+// Right side key groups span batches, so right rows are copied into flat output
+// columns. Each row holds a few of many keys, right rows repeat for several
+// left rows, and a right batch may hold maps instead of flat maps. A flat map
+// used only by the filter is copied as well.
+TEST_F(MergeJoinTest, flatMapVectorCopiedSparseKeys) {
+  using Entries = std::vector<std::pair<int32_t, std::optional<int64_t>>>;
+  constexpr int32_t kNumKeys{200};
+  auto makeBatches = [&](std::string_view prefix,
+                         const std::vector<std::vector<int64_t>>& keyBatches) {
+    std::vector<RowVectorPtr> maps;
+    std::vector<RowVectorPtr> flatMaps;
+    int32_t batch{0};
+    for (const auto& keyBatch : keyBatches) {
+      std::vector<std::optional<Entries>> entries;
+      for (vector_size_t row = 0; row < keyBatch.size(); ++row) {
+        if (row % 5 == 2) {
+          entries.emplace_back(std::nullopt);
+          continue;
+        }
+        Entries rowEntries;
+        const int32_t firstKey = (row * 37 + batch * 11) % kNumKeys;
+        for (int32_t i = 0; i < 3; ++i) {
+          rowEntries.emplace_back(
+              (firstKey + i * 67) % kNumKeys,
+              (row + i) % 4 == 0
+                  ? std::nullopt
+                  : std::optional<int64_t>(keyBatch[row] * 10 + i));
+        }
+        entries.emplace_back(std::move(rowEntries));
+      }
+      auto keys = makeFlatVector<int64_t>(keyBatch);
+      auto map = makeNullableMapVector<int32_t, int64_t>(entries);
+      const std::vector<std::string> names = {
+          fmt::format("{}0", prefix), fmt::format("{}1", prefix)};
+      maps.push_back(makeRowVector(names, {keys, map}));
+      flatMaps.push_back(makeRowVector(
+          names, {keys, facebook::velox::test::withFlatMapBase(map)}));
+      ++batch;
+    }
+    return std::make_pair(maps, flatMaps);
+  };
+  const auto [leftMaps, leftFlatMaps] =
+      makeBatches("t", {{1, 1, 2, 5, 5, 5, 7}, {8, 9, 9}});
+  const auto [rightMaps, rightFlatMaps] = makeBatches(
+      "u", {{1, 1, 1}, {1, 2, 3}, {5, 5}, {5, 6, 7, 8}, {8, 9}, {9, 9}});
+  std::vector<RowVectorPtr> rightMixed;
+  for (auto i = 0; i < rightMaps.size(); ++i) {
+    rightMixed.push_back(i % 2 == 0 ? rightMaps[i] : rightFlatMaps[i]);
+  }
+
+  auto makePlan = [&](const std::vector<RowVectorPtr>& left,
+                      const std::vector<RowVectorPtr>& right,
+                      const std::string& filter,
+                      const std::vector<std::string>& outputs,
+                      core::JoinType joinType) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    return PlanBuilder(planNodeIdGenerator)
+        .values(left)
+        .mergeJoin(
+            {"t0"},
+            {"u0"},
+            PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+            filter,
+            outputs,
+            joinType)
+        .planNode();
+  };
+
+  CursorParameters params;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "3"},
+      {core::QueryConfig::kMaxOutputBatchRows, "3"},
+  };
+  const std::vector<std::string> allColumns{"t0", "t1", "u0", "u1"};
+  for (auto joinType :
+       {core::JoinType::kInner,
+        core::JoinType::kLeft,
+        core::JoinType::kRight,
+        core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    {
+      SCOPED_TRACE("flat maps");
+      assertFlatMapResults(
+          params,
+          makePlan(leftMaps, rightMaps, "", allColumns, joinType),
+          makePlan(leftFlatMaps, rightFlatMaps, "", allColumns, joinType),
+          {1, 3});
+    }
+    {
+      SCOPED_TRACE("maps and flat maps");
+      assertFlatMapResults(
+          params,
+          makePlan(leftMaps, rightMaps, "", allColumns, joinType),
+          makePlan(leftFlatMaps, rightMixed, "", allColumns, joinType),
+          {1});
+    }
+    {
+      SCOPED_TRACE("filter only");
+      const std::string filter{
+          "element_at(u1, 67::INTEGER) IS NULL OR "
+          "element_at(t1, 37::INTEGER) IS NOT NULL"};
+      const std::vector<std::string> outputs{"t0", "u0"};
+      assertFlatMapResults(
+          params,
+          makePlan(leftMaps, rightMaps, filter, outputs, joinType),
+          makePlan(leftFlatMaps, rightFlatMaps, filter, outputs, joinType),
+          {});
+    }
+  }
+}
+
+TEST_F(MergeJoinTest, flatMapVectorCopiedKeysAbsentFromCopiedRows) {
+  auto left = makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 1})});
+  std::vector<RowVectorPtr> right{
+      makeRowVector(
+          {"u0", "u1"},
+          {
+              makeFlatVector<int64_t>({1, 1}),
+              makeFlatMapVector<int32_t, int64_t>({{{1, 10}}, {{2, 20}}}),
+          }),
+      makeRowVector(
+          {"u0", "u1"},
+          {
+              makeFlatVector<int64_t>({1, 2, 2}),
+              makeFlatMapVector<int32_t, int64_t>({
+                  {{3, 30}},
+                  {{1'000, 1}, {3, 31}},
+                  {{1'000, 2}},
+              }),
+          }),
+  };
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values({left})
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                      "",
+                      {"t0", "u1"},
+                      core::JoinType::kInner)
+                  .planNode();
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>({1, 1, 1, 1, 1, 1}),
+      makeFlatMapVector<int32_t, int64_t>({
+          {{1, 10}},
+          {{2, 20}},
+          {{3, 30}},
+          {{1, 10}},
+          {{2, 20}},
+          {{3, 30}},
+      }),
+  });
+
+  CursorParameters params;
+  params.planNode = plan;
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  readCursorAsync(
+      *cursor,
+      [](TaskCursor* taskCursor) {
+        taskCursor->setNoMoreSplits();
+        return ContinueFuture::makeEmpty();
+      },
+      5'000'000,
+      [&](const RowVectorPtr& vector) { results.push_back(vector); });
+  ASSERT_EQ(results.size(), 1);
+  facebook::velox::test::assertEqualVectors(expected, results[0]);
 }

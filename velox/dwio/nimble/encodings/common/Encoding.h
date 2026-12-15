@@ -28,8 +28,10 @@
 #include "velox/dwio/nimble/encodings/common/EncodingPrefix.h"
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -78,6 +80,21 @@ namespace facebook::nimble {
 class DecodedStringBuffers;
 class EncodingBufferPool;
 class SharedDictionaryAlphabet;
+
+/// Writer-provided input for shared dictionary value-stream encoding.
+/// E.g. the values ["b", "c", "a"] against the dictionary ["a", "b"] are
+/// {.indices = [1, 0], .inDictionary = [true, false, true]}, and the writer
+/// stores "c" inline as an exception.
+struct SharedDictionaryEncodingInput {
+  /// One dictionary index for each non-null input value the dictionary
+  /// holds, in value order. That is every value, unless inDictionary is
+  /// non-empty.
+  std::span<const uint32_t> indices;
+  /// One flag per non-null input value, true for a value the dictionary
+  /// holds. Empty when the dictionary holds every value. A pruned dictionary
+  /// misses the rest, and the encoding stores them as exceptions.
+  std::span<const bool> inDictionary{};
+};
 
 template <typename T, typename Filter, typename ExtractValues, bool kIsDense>
 using DecoderVisitor =
@@ -172,6 +189,18 @@ class Encoding {
     /// full value width. Only the writer reads this option: a reader looks
     /// indices up in the stored alphabet whatever its order.
     bool sortDictionaryAlphabet{false};
+
+    /// When true, MainlyConstantEncoding::estimateSize prices both children of
+    /// numeric streams as the nested selection in encode() picks them: as the
+    /// candidate with the lowest size times read factor. The is-common bitmap
+    /// is priced among SparseBool, Constant and Trivial. The other values are
+    /// priced over their own range and unique count among FixedBitWidth,
+    /// Constant, Trivial and, for integers, Dictionary. When false, it prices
+    /// the bitmap as SparseBool and the other values as FixedBitWidth over the
+    /// range of the whole stream. String streams always keep the default
+    /// estimate. Only the writer reads this option.
+    // TODO: Enable by default.
+    bool mainlyConstantNestedEstimate{false};
 
     /// When true, FixedBitWidthEncoding stores eligible integer chunks as
     /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to
@@ -664,7 +693,10 @@ void readDenseMaterializedIndices(
   outerNonNullRows.resize(numNonNulls);
   auto* rawOuterNonNullRows = outerNonNullRows.data();
   velox::simd::indicesOfSetBits(
-      rawNulls, readOffset, readOffset + numReadRows, rawOuterNonNullRows);
+      rawNulls,
+      readOffset,
+      readOffset + numReadRows,
+      outerNonNullRows.paddedData());
   for (auto& row : outerNonNullRows) {
     row = row - readOffset + valueOutputOffset;
   }
@@ -862,7 +894,7 @@ void readWithVisitorFast(
     }
     outerRows.resize(numRows);
     auto numNonNulls = velox::simd::indicesOfSetBits(
-        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.data());
+        nulls, visitor.rowIndex(), visitor.numRows(), outerRows.paddedData());
     outerRows.resize(numNonNulls);
     if (outerRows.empty()) {
       if constexpr (kOutputNulls) {

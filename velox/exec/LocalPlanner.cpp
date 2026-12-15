@@ -27,7 +27,6 @@
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/exec/Expand.h"
 #include "velox/exec/FilterProject.h"
-#include "velox/exec/FixedPointOperators.h"
 #include "velox/exec/GroupId.h"
 #include "velox/exec/HashAggregation.h"
 #include "velox/exec/HashBuild.h"
@@ -41,6 +40,7 @@
 #include "velox/exec/MixedUnion.h"
 #include "velox/exec/NestedLoopJoinBuild.h"
 #include "velox/exec/NestedLoopJoinProbe.h"
+#include "velox/exec/Observe.h"
 #include "velox/exec/OperatorTraceScan.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/ParallelProject.h"
@@ -68,6 +68,8 @@
 #include "velox/exec/VectorSearchJoinProbe.h"
 #endif
 #include "velox/exec/Window.h"
+#include "velox/exec/fixedpoint/StateHashJoin.h"
+#include "velox/exec/fixedpoint/StateSource.h"
 
 namespace facebook::velox::exec {
 
@@ -772,6 +774,11 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
       operators.push_back(
           std::make_unique<MarkSorted>(id, ctx.get(), markSortedNode));
     } else if (
+        auto observeNode =
+            std::dynamic_pointer_cast<const core::ObserveNode>(planNode)) {
+      operators.push_back(
+          std::make_unique<Observe>(id, ctx.get(), observeNode));
+    } else if (
         auto localMerge =
             std::dynamic_pointer_cast<const core::LocalMergeNode>(planNode)) {
       auto localMergeOp =
@@ -826,18 +833,18 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
         auto fixedPoint =
             std::dynamic_pointer_cast<const core::FixedPointNode>(planNode)) {
       operators.push_back(
-          FixedPointOperators::create(id, ctx.get(), fixedPoint));
+          std::make_unique<StateSource>(id, ctx.get(), fixedPoint));
     } else if (
         auto stateSource =
             std::dynamic_pointer_cast<const core::StateSourceNode>(planNode)) {
       operators.push_back(
-          FixedPointOperators::create(id, ctx.get(), stateSource));
+          std::make_unique<StateSource>(id, ctx.get(), stateSource));
     } else if (
         auto stateHashJoin =
             std::dynamic_pointer_cast<const core::StateHashJoinNode>(
                 planNode)) {
       operators.push_back(
-          FixedPointOperators::create(id, ctx.get(), stateHashJoin));
+          std::make_unique<StateHashJoin>(id, ctx.get(), stateHashJoin));
     } else if (
         const auto traceScanNode =
             std::dynamic_pointer_cast<const core::TraceScanNode>(planNode)) {

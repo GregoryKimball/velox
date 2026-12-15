@@ -19,11 +19,70 @@
 #include <array>
 #include <limits>
 
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/VectorTypeUtils.h"
 
 namespace facebook::velox::serializer::presto::detail {
 namespace {
+// Adds, for each row, the sizes of the values of its keys and its share of the
+// key, count, bitmap and value column header of each of its keys.
+void estimateFlatMapSerializedSize(
+    const FlatMapVector& flatMap,
+    const folly::Range<const vector_size_t*>& rows,
+    vector_size_t** sizes,
+    Scratch& scratch) {
+  const auto numKeys = flatMap.numDistinctKeys();
+  std::vector<vector_size_t> keyBytes(numKeys);
+  std::vector<vector_size_t*> keyBytesPointers(numKeys);
+  raw_vector<vector_size_t> channels(numKeys);
+  for (column_index_t channel = 0; channel < numKeys; ++channel) {
+    keyBytesPointers[channel] = &keyBytes[channel];
+    channels[channel] = channel;
+  }
+  estimateSerializedSizeInt(
+      flatMap.distinctKeys().get(),
+      folly::Range<const vector_size_t*>(channels.data(), numKeys),
+      keyBytesPointers.data(),
+      scratch);
+  const vector_size_t valueHeaderSize =
+      2 * sizeof(int32_t) + typeToEncodingName(flatMap.valueType()).size() + 1;
+  raw_vector<vector_size_t> keyRows;
+  std::vector<vector_size_t*> keySizes;
+  for (column_index_t channel = 0; channel < numKeys; ++channel) {
+    const auto& values = flatMap.mapValuesAt(channel);
+    if (values == nullptr) {
+      continue;
+    }
+    keyRows.clear();
+    keySizes.clear();
+    const auto* inMap = flatMap.rawInMapsAt(channel);
+    for (auto i = 0; i < rows.size(); ++i) {
+      const auto row = rows[i];
+      if (flatMap.isNullAt(row) ||
+          (inMap != nullptr && !bits::isBitSet(inMap, row))) {
+        continue;
+      }
+      keyRows.push_back(row);
+      keySizes.push_back(sizes[i]);
+    }
+    if (!keyRows.empty()) {
+      const vector_size_t presenceSize = bits::divRoundUp(
+          keyBytes[channel] + sizeof(int32_t) + bits::nbytes(rows.size()) +
+              valueHeaderSize,
+          keyRows.size());
+      for (auto* size : keySizes) {
+        addToSize(size, presenceSize);
+      }
+      estimateSerializedSizeInt(
+          values.get(),
+          folly::Range<const vector_size_t*>(keyRows.data(), keyRows.size()),
+          keySizes.data(),
+          scratch);
+    }
+  }
+}
+
 template <TypeKind Kind>
 void estimateFlattenedConstantSerializedSize(
     const BaseVector* vector,
@@ -87,7 +146,8 @@ void estimateFlatSerializedSize(
     auto nulls = nullsHolder.get(bits::nwords(numRows));
     simd::gatherBits(rawNulls, rows, nulls);
     auto nonNulls = nonNullsHolder.get(numRows);
-    const auto numNonNull = simd::indicesOfSetBits(nulls, 0, numRows, nonNulls);
+    const auto numNonNull =
+        simd::indicesOfSetBits(nulls, 0, numRows, nonNullsHolder.paddedData());
     for (int32_t i = 0; i < numNonNull; ++i) {
       addToSize(sizes[nonNulls[i]], valueSize);
     }
@@ -122,7 +182,8 @@ void estimateFlatSerializedSizeVarcharOrVarbinary(
     auto nulls = nullsHolder.get(bits::nwords(numRows));
     simd::gatherBits(rawNulls, rows, nulls);
     auto* nonNulls = nonNullsHolder.get(numRows);
-    auto numNonNull = simd::indicesOfSetBits(nulls, 0, numRows, nonNulls);
+    auto numNonNull =
+        simd::indicesOfSetBits(nulls, 0, numRows, nonNullsHolder.paddedData());
 
     for (int32_t i = 0; i < numNonNull; ++i) {
       addToSize(
@@ -278,7 +339,7 @@ ParentRows collectNonNullRows(
     simd::gatherBits(rawNulls, rows, nulls);
     auto* positions = positionsHolder.get(numRows);
     const auto numNonNull =
-        simd::indicesOfSetBits(nulls, 0, numRows, positions);
+        simd::indicesOfSetBits(nulls, 0, numRows, positionsHolder.paddedData());
     auto* nonNullRows = nonNullRowsHolder.get(numNonNull);
     auto* nonNullSizes = nonNullSizesHolder.get(numNonNull);
     for (auto i = 0; i < numNonNull; ++i) {
@@ -571,6 +632,23 @@ void estimateSerializedSizeInt(
           scratch);
       break;
     }
+    case VectorEncoding::Simple::FLAT_MAP: {
+      std::vector<vector_size_t> rows;
+      std::vector<vector_size_t*> rowSizes;
+      for (int32_t i = 0; i < ranges.size(); ++i) {
+        for (auto row = ranges[i].begin; row < ranges[i].begin + ranges[i].size;
+             ++row) {
+          rows.push_back(row);
+          rowSizes.push_back(sizes[i]);
+        }
+      }
+      estimateFlatMapSerializedSize(
+          *vector->asUnchecked<FlatMapVector>(),
+          folly::Range<const vector_size_t*>(rows.data(), rows.size()),
+          rowSizes.data(),
+          scratch);
+      break;
+    }
     case VectorEncoding::Simple::ARRAY: {
       auto arrayVector = vector->as<ArrayVector>();
       std::vector<IndexRange> childRanges;
@@ -726,7 +804,8 @@ void estimateSerializedSizeInt(
         auto nulls = nullsHolder.get(bits::nwords(numRows));
         simd::gatherBits(vector->rawNulls(), rows, nulls);
         auto mutableInnerRows = innerRowsHolder.get(numRows);
-        numInner = simd::indicesOfSetBits(nulls, 0, numRows, mutableInnerRows);
+        numInner = simd::indicesOfSetBits(
+            nulls, 0, numRows, innerRowsHolder.paddedData());
         innerSizes = innerSizesHolder.get(numInner);
         for (auto i = 0; i < numInner; ++i) {
           innerSizes[i] = sizes[mutableInnerRows[i]];
@@ -763,6 +842,10 @@ void estimateSerializedSizeInt(
           scratch);
       break;
     }
+    case VectorEncoding::Simple::FLAT_MAP:
+      estimateFlatMapSerializedSize(
+          *vector->asUnchecked<FlatMapVector>(), rows, sizes, scratch);
+      break;
     case VectorEncoding::Simple::ARRAY: {
       auto* arrayVector = vector->as<ArrayVector>();
       estimateCollectionSerializedSize(

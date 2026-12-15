@@ -50,6 +50,17 @@ class FormatStringCallToSpecialForm : public exec::FunctionCallToSpecialForm {
       bool trackCpuUsage,
       const core::QueryConfig& config) override;
 
+  exec::VectorFunctionMetadata metadata() const override {
+    return exec::VectorFunctionMetadataBuilder()
+        .defaultNullBehavior(false)
+        .build();
+  }
+
+  /// Returns the signature for a varchar format followed by any number of
+  /// values of any type. The list is partial: a format of another type stored
+  /// as VARCHAR is also accepted.
+  exec::SpecialFormSignatures signatures() const override;
+
   /// Canonical Spark function name.
   static constexpr const char* kFormatString = "format_string";
 

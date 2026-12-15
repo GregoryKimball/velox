@@ -34,6 +34,7 @@
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyIntegerEncoding.h"
 #include "velox/dwio/nimble/encodings/PFOREncoding.h"
 #include "velox/dwio/nimble/encodings/PartitionedEliasFanoEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
@@ -134,7 +135,7 @@ struct EncodingSizeEstimation {
         // candidate. MainlyConstantEncoding::estimateSize already supports
         // usePerBlockStats + blockSize params.
         return MainlyConstantEncoding<T>::estimateSize(
-            entryCount, statistics, options);
+            entryCount, statistics, options, nestedEncodingReadFactors);
       }
       case EncodingType::Trivial: {
         return TrivialEncoding<physicalType>::estimateSize(entryCount);
@@ -355,9 +356,6 @@ struct EncodingSizeEstimation {
         return RLEEncoding<std::string_view>::estimateSize(
             entryCount, statistics, options);
       }
-      case EncodingType::Fsst: {
-        return FsstEncoding::estimateSize(entryCount, statistics, options);
-      }
       default: {
         return std::nullopt;
       }
@@ -373,6 +371,14 @@ struct EncodingSizeEstimation {
       case EncodingType::Constant: {
         return ConstantEncoding<std::string_view>::estimateSize(
             values, statistics, options);
+      }
+      // MainlyInteger converts the values, so the statistics-only estimate
+      // declines it.
+      case EncodingType::MainlyInteger: {
+        return MainlyIntegerEncoding::estimateSize(values, options);
+      }
+      case EncodingType::Fsst: {
+        return FsstEncoding::estimateSize(values, statistics, options);
       }
       default: {
         return estimateStringSize(

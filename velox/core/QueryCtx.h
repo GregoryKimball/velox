@@ -22,6 +22,7 @@
 #include <folly/container/F14Set.h>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string_view>
 #include <typeindex>
 #include "velox/common/base/Exceptions.h"
@@ -330,8 +331,20 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
     return connectorSessionProperties_;
   }
 
-  std::shared_ptr<filesystems::TokenProvider> fsTokenProvider() const {
-    return fsTokenProvider_;
+  std::shared_ptr<filesystems::TokenProvider> tokenProvider() const {
+    return tokenProvider_;
+  }
+
+  /// Sets the provider of file system tokens. Must be called at most once, on
+  /// a query created without one, before the query runs anything that reads
+  /// files. A process that parses, optimizes and runs a query uses one QueryCtx
+  /// for all three, and its provider is known only once the parsed query's
+  /// permissions are checked.
+  void setTokenProvider(
+      std::shared_ptr<filesystems::TokenProvider> tokenProvider) {
+    VELOX_USER_CHECK_NOT_NULL(tokenProvider, "Token provider must not be null");
+    VELOX_USER_CHECK_NULL(tokenProvider_, "Token provider is already set");
+    tokenProvider_ = std::move(tokenProvider);
   }
 
   /// Which of this query's metadata entries hold credentials. Fixed for the
@@ -585,7 +598,7 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
   // Indicates if this query is under memory arbitration or not.
   std::atomic_bool underArbitration_{false};
   std::vector<ContinuePromise> arbitrationPromises_;
-  std::shared_ptr<filesystems::TokenProvider> fsTokenProvider_;
+  std::shared_ptr<filesystems::TokenProvider> tokenProvider_;
   const CredentialKeys credentialKeys_;
   // Callbacks invoked before destruction to clean up external resources.
   // Guarded by mutex_; tasks of one query register concurrently.
@@ -615,9 +628,14 @@ class QueryCtx : public std::enable_shared_from_this<QueryCtx> {
 // Represents the state of one thread of query execution.
 class ExecCtx {
  public:
-  ExecCtx(memory::MemoryPool* pool, QueryCtx* queryCtx)
+  /// @param driverUniqueId See driverUniqueId().
+  ExecCtx(
+      memory::MemoryPool* pool,
+      QueryCtx* queryCtx,
+      std::optional<int64_t> driverUniqueId = std::nullopt)
       : pool_(pool),
         queryCtx_(queryCtx),
+        driverUniqueId_(driverUniqueId),
         optimizationParams_(queryCtx),
         vectorPool_(
             optimizationParams_.exprEvalCacheEnabled
@@ -676,6 +694,13 @@ class ExecCtx {
 
   QueryCtx* queryCtx() const {
     return queryCtx_;
+  }
+
+  /// Returns an id of the driver evaluating these expressions, distinct across
+  /// the drivers that evaluate the same expressions in a query, or nullopt if
+  /// the creator has none. Operators set it in tasks with a unique id.
+  std::optional<int64_t> driverUniqueId() const {
+    return driverUniqueId_;
   }
 
   /// Returns an uninitialized  SelectivityVector from a pool. Allocates new one
@@ -781,6 +806,7 @@ class ExecCtx {
   // Pool for all Buffers for this thread.
   memory::MemoryPool* const pool_;
   QueryCtx* const queryCtx_;
+  const std::optional<int64_t> driverUniqueId_;
 
   const OptimizationParams optimizationParams_;
   // A pool of preallocated DecodedVectors for use by expressions and

@@ -949,7 +949,8 @@ TEST_F(TaskTest, errorsOnUnregisteredExchangeTransport) {
   ASSERT_EQ(ExchangeTransportRegistry::tryGet(transportKind), nullptr);
 
   auto plan = PlanBuilder()
-                  .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .exchange(ROW("a", BIGINT()))
                   .planFragment();
 
   auto task = Task::create(
@@ -1028,7 +1029,8 @@ TEST_F(TaskTest, customExchangeTransportLifecycle) {
   queryRegistry->insert(transportKind, entry);
 
   auto plan = PlanBuilder()
-                  .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .exchange(ROW("a", BIGINT()))
                   .planFragment();
   const auto exchangeNodeId = plan.planNode->id();
   auto task = Task::create(
@@ -1115,10 +1117,10 @@ TEST_F(TaskTest, customExchangeTransportMergeUsesTaskClient) {
                 operatorId, ctx, node);
           }));
 
-  auto plan =
-      PlanBuilder()
-          .mergeExchange(ROW("a", BIGINT()), {"a"}, "Presto", transportKind)
-          .planFragment();
+  auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .mergeExchange(ROW("a", BIGINT()), {"a"})
+                  .planFragment();
   const auto mergeNodeId = plan.planNode->id();
   auto task = Task::create(
       "task-custom-merge-exchange",
@@ -1199,7 +1201,8 @@ TEST_F(TaskTest, customExchangeTransportContext) {
   auto task = Task::create(
       "task-exchange-context",
       PlanBuilder()
-          .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+          .setShuffleOptions({.transportKind = transportKind})
+          .exchange(ROW("a", BIGINT()))
           .planFragment(),
       /*destination=*/2,
       queryCtx,
@@ -1312,7 +1315,8 @@ DEBUG_ONLY_TEST_F(
     PlanBuilder builder;
     core::PlanNodeId exchangeNodeId;
     auto plan = builder.newPlan()
-                    .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                    .setShuffleOptions({.transportKind = transportKind})
+                    .exchange(ROW("a", BIGINT()))
                     .capturePlanNodeId(exchangeNodeId)
                     .hashJoin(
                         "a = b",
@@ -1417,7 +1421,8 @@ DEBUG_ONLY_TEST_F(TaskTest, groupedSplitDuringStartupWaitsForDrivers) {
           }));
 
   auto plan = PlanBuilder()
-                  .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .exchange(ROW("a", BIGINT()))
                   .planFragment();
   const auto exchangeNodeId = plan.planNode->id();
   plan.executionStrategy = core::ExecutionStrategy::kGrouped;
@@ -1467,7 +1472,8 @@ TEST_F(TaskTest, errorsOnNullExchangeOperator) {
   auto task = Task::create(
       "task-null-exchange-operator",
       PlanBuilder()
-          .exchange(ROW("a", BIGINT()), "Presto", transportKind)
+          .setShuffleOptions({.transportKind = transportKind})
+          .exchange(ROW("a", BIGINT()))
           .planFragment(),
       0,
       queryCtx,
@@ -1500,10 +1506,10 @@ TEST_F(TaskTest, errorsOnExchangeTransportWithoutMergeSupport) {
     ExchangeTransportRegistry::global().erase(transportKind);
   };
 
-  auto plan =
-      PlanBuilder()
-          .mergeExchange(ROW("a", BIGINT()), {"a"}, "Presto", transportKind)
-          .planFragment();
+  auto plan = PlanBuilder()
+                  .setShuffleOptions({.transportKind = transportKind})
+                  .mergeExchange(ROW("a", BIGINT()), {"a"})
+                  .planFragment();
 
   auto task = Task::create(
       "task-exchange-transport-without-merge",
@@ -1560,90 +1566,6 @@ TEST_F(TaskTest, concurrentSplitGroups) {
     task->requestCancel();
     TaskMonitor::waitForCompletion(*task);
   }
-}
-
-TEST_F(TaskTest, allSplitsConsumedMultipleSources) {
-  // Create data for all sources
-  auto data = makeRowVector({makeFlatIdentityVector<int64_t>(100)});
-
-  // Create temp files for each data source
-
-  auto filePath1 = writeToFile(data);
-  auto filePath2 = writeToFile(data);
-  auto filePath3 = writeToFile(data);
-
-  // Create a plan with two joins and three source nodes
-  core::PlanNodeId scanNodeId1;
-  core::PlanNodeId scanNodeId2;
-  core::PlanNodeId scanNodeId3;
-
-  PlanBuilder builder;
-
-  auto plan = builder.newPlan()
-                  .tableScan(data->rowType())
-                  .capturePlanNodeId(scanNodeId1)
-                  .project({"c0 as t0"})
-                  .hashJoin(
-                      "t0 = c0",
-                      builder.newPlan()
-                          .tableScan(data->rowType())
-                          .capturePlanNodeId(scanNodeId2)
-                          .planNode(),
-                      {"c0"})
-                  .project({"c0 as u0"})
-                  .hashJoin(
-                      "u0 = c0",
-                      builder.newPlan()
-                          .tableScan(data->rowType())
-                          .capturePlanNodeId(scanNodeId3)
-                          .planNode(),
-                      {"c0"})
-                  .planFragment();
-
-  auto consumer = [](RowVectorPtr /* unused */,
-                     bool /* unused */,
-                     ContinueFuture* /* unused */) {
-    return BlockingReason::kNotBlocked;
-  };
-
-  auto task = Task::create(
-      "task-splits-multiple",
-      std::move(plan),
-      0,
-      core::QueryCtx::create(driverExecutor_.get()),
-      Task::ExecutionMode::kParallel,
-      consumer);
-
-  task->start(1);
-
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  auto split1 = exec::Split(makeHiveConnectorSplit(filePath1->getPath()));
-  auto split2 = exec::Split(makeHiveConnectorSplit(filePath2->getPath()));
-  auto split3 = exec::Split(makeHiveConnectorSplit(filePath3->getPath()));
-
-  task->addSplit(scanNodeId1, std::move(split1));
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->addSplit(scanNodeId2, std::move(split2));
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->addSplit(scanNodeId3, std::move(split3));
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->noMoreSplits(scanNodeId1);
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->noMoreSplits(scanNodeId2);
-  ASSERT_FALSE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  task->noMoreSplits(scanNodeId3);
-  TaskMonitor::waitForCompletion(*task);
-
-  ASSERT_TRUE(task->allSplitsConsumed(task->planFragment().planNode.get()));
-
-  auto projectNode = task->planFragment().planNode->sources()[0];
-  ASSERT_TRUE(task->allSplitsConsumed(projectNode.get()));
 }
 
 TEST_F(TaskTest, hasMixedExecutionGroupJoin) {
@@ -2107,7 +2029,7 @@ TEST_F(TaskTest, supportSerialExecutionMode) {
   auto plan = PlanBuilder()
                   .tableScan(ROW({"c0"}, {BIGINT()}))
                   .project({"c0 % 10"})
-                  .partitionedOutput({}, 1, std::vector<std::string>{"p0"})
+                  .gather(std::vector<std::string>{"p0"})
                   .planFragment();
   // PartitionedOutput does not support serial execution mode, therefore the
   // task doesn't support it either.
@@ -2173,8 +2095,7 @@ TEST_F(TaskTest, updateBroadCastOutputBuffers) {
 TEST_F(TaskTest, executionEndsBeforeOutputIsConsumed) {
   auto data = makeRowVector({makeFlatVector<int64_t>({0, 1, 10})});
   CursorParameters params;
-  params.planNode =
-      PlanBuilder().values(data).partitionedOutput({}, 1).planNode();
+  params.planNode = PlanBuilder().values(data).gather().planNode();
   params.queryCtx = core::QueryCtx::create(executor_.get());
   auto cursor = TaskCursor::create(params);
   auto task = cursor->task();
@@ -2221,8 +2142,7 @@ TEST_F(TaskTest, taskStatsPreserveFinalOutputBufferStats) {
     dataBatches.push_back(makeRowVector({makeFlatVector<int64_t>({0, 1, 10})}));
   }
 
-  auto plan =
-      PlanBuilder().values(dataBatches).partitionedOutput({}, 1).planNode();
+  auto plan = PlanBuilder().values(dataBatches).gather().planNode();
 
   CursorParameters params;
   params.planNode = plan;
@@ -2434,8 +2354,7 @@ TEST_F(TaskTest, outputBufferSize) {
     dataBatches.push_back(makeRowVector({makeFlatVector<int64_t>({0, 1, 10})}));
   }
 
-  auto plan =
-      PlanBuilder().values(dataBatches).partitionedOutput({}, 1).planNode();
+  auto plan = PlanBuilder().values(dataBatches).gather().planNode();
 
   CursorParameters params;
   params.planNode = plan;
@@ -3265,11 +3184,10 @@ DEBUG_ONLY_TEST_F(TaskTest, taskReclaimStats) {
       makeFlatIdentityVector<int64_t>(50),
       makeFlatIdentityVector<int64_t>(50),
   });
-  const auto plan =
-      PlanBuilder()
-          .values(data)
-          .partitionedOutput({}, 1, std::vector<std::string>{"c0"})
-          .planFragment();
+  const auto plan = PlanBuilder()
+                        .values(data)
+                        .gather(std::vector<std::string>{"c0"})
+                        .planFragment();
 
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Task::requestPauseLocked",
@@ -3336,11 +3254,10 @@ DEBUG_ONLY_TEST_F(TaskTest, taskPauseTime) {
     valueInputs.push_back(fuzzer.fuzzRow(rowType));
   }
 
-  const auto plan =
-      PlanBuilder()
-          .values(valueInputs)
-          .partitionedOutput({}, 1, std::vector<std::string>{"c0"})
-          .planFragment();
+  const auto plan = PlanBuilder()
+                        .values(valueInputs)
+                        .gather(std::vector<std::string>{"c0"})
+                        .planFragment();
 
   std::atomic_bool taskPauseWaitFlag{true};
   folly::EventCount taskPauseWait;
@@ -3410,11 +3327,10 @@ TEST_F(TaskTest, updateStatsWhileCloseOffThreadDriver) {
       makeFlatIdentityVector<int64_t>(50),
       makeFlatIdentityVector<int64_t>(50),
   });
-  const auto plan =
-      PlanBuilder()
-          .tableScan(data->rowType())
-          .partitionedOutput({}, 1, std::vector<std::string>{"c0"})
-          .planFragment();
+  const auto plan = PlanBuilder()
+                        .tableScan(data->rowType())
+                        .gather(std::vector<std::string>{"c0"})
+                        .planFragment();
   auto task = Task::create(
       "task",
       std::move(plan),

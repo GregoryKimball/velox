@@ -199,7 +199,7 @@ EqualityDeleteFileReader::EqualityDeleteFileReader(
       0,
       deleteFile.fileSizeInBytes);
 
-  dwio::common::ReaderOptions deleteReaderOpts(pool_);
+  dwio::common::ReaderOptions deleteReaderOpts(pool_, scanSpec);
   // TODO: Use separate IoStatistics for data and metadata.
   deleteReaderOpts.setDataIoStats(ioStatistics);
   deleteReaderOpts.setMetadataIoStats(ioStatistics);
@@ -217,6 +217,7 @@ EqualityDeleteFileReader::EqualityDeleteFileReader(
       .tokenProvider = connectorQueryCtx->fsTokenProvider()};
   FileProperties fileProperties;
   fileProperties.fileReadOps = fileReadOps;
+  fileProperties.cancellationToken = connectorQueryCtx->cancellationToken();
   auto deleteFileHandleCachePtr =
       fileHandleFactory->generate(fileHandleKey, &fileProperties);
   auto deleteFileInput = connector::BufferedInputBuilder::getInstance()->create(
@@ -237,7 +238,6 @@ EqualityDeleteFileReader::EqualityDeleteFileReader(
       nullptr,
       nullptr,
       deleteSplit,
-      scanSpec,
       nullptr,
       deleteFileSchema,
       nullptr,

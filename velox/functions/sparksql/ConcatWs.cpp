@@ -386,9 +386,22 @@ exec::ExprPtr ConcatWsCallToSpecialForm::constructSpecialForm(
       type,
       std::move(args),
       std::move(concatWsFunction),
-      exec::VectorFunctionMetadataBuilder().defaultNullBehavior(false).build(),
+      metadata(),
       kConcatWs,
       trackCpuUsage);
+}
+
+exec::SpecialFormSignatures ConcatWsCallToSpecialForm::signatures() const {
+  return {
+      .signatures =
+          {
+              exec::FunctionSignatureBuilder()
+                  .argumentType("varchar")
+                  .variableArity("varchar")
+                  .returnType("varchar")
+                  .build(),
+          },
+  };
 }
 
 } // namespace facebook::velox::functions::sparksql

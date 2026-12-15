@@ -299,14 +299,15 @@ class QueryConfig {
       "Maximum compiled regex patterns per function instance per thread.")
 
   /// Used for backpressure to block local exchange producers when the local
-  /// exchange buffer reaches or exceeds this size.
+  /// exchange buffer reaches or exceeds this size. Must be at least 1.
   VELOX_QUERY_CONFIG(
       kMaxLocalExchangeBufferSize,
       maxLocalExchangeBufferSize,
       "max_local_exchange_buffer_size",
       uint64_t,
       32UL << 20,
-      "Max local exchange buffer size in bytes for backpressure.")
+      "Max local exchange buffer size in bytes for backpressure. Must be at "
+      "least 1.")
 
   /// Limits the number of partitions created by a local exchange.
   VELOX_QUERY_CONFIG(
@@ -358,14 +359,14 @@ class QueryConfig {
       "Maximum vectors buffered in each local merge source.")
 
   /// Maximum size in bytes to accumulate in ExchangeQueue. Enforced
-  /// approximately, not strictly.
+  /// approximately, not strictly. Must be at least 1.
   VELOX_QUERY_CONFIG(
       kMaxExchangeBufferSize,
       maxExchangeBufferSize,
       "exchange.max_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum bytes to accumulate in ExchangeQueue.")
+      "Maximum bytes to accumulate in ExchangeQueue. Must be at least 1.")
 
   /// Maximum size in bytes to accumulate among all sources of the merge
   /// exchange. Enforced approximately, not strictly.
@@ -526,14 +527,16 @@ class QueryConfig {
       32UL << 20,
       "Maximum bytes to buffer in PartitionedOutput operator.")
 
-  /// The maximum size in bytes for the task's buffered output.
+  /// The maximum size in bytes for the task's buffered output. Must be at
+  /// least 1.
   VELOX_QUERY_CONFIG(
       kMaxOutputBufferSize,
       maxOutputBufferSize,
       "max_output_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum size in bytes for the task's buffered output.")
+      "Maximum size in bytes for the task's buffered output. Must be at least "
+      "1.")
 
   /// Preferred size of batches in bytes to be returned by operators from
   /// Operator::getOutput.
@@ -1672,7 +1675,9 @@ class QueryConfig {
       "property is 0, the function's floor applies; it may be fractional, "
       "pacing discrete admissions using the learned service horizon. This "
       "value, or 50 if it is 0, applies when the function declares no floor. "
-      "Only used when "
+      "When rpc.ratelimiter.tighten_limit is true and this property is not "
+      "set, the floor is at most the ceiling times "
+      "rpc.ratelimiter.decrease_factor. Only used when "
       "rpc.ratelimiter.adaptive_enabled is true. "
       "Queries that resolve to the same policy share a backend's rate "
       "limiter, and each distinct policy gets its own.")
@@ -1715,7 +1720,8 @@ class QueryConfig {
       "limiter, and each distinct policy gets its own.")
 
   /// Whether rpc.ratelimiter.max_limit can only lower a function's ceiling
-  /// instead of replacing it.
+  /// instead of replacing it, with the floor at most one decrease step below
+  /// the ceiling.
   VELOX_QUERY_CONFIG(
       kRpcRateLimiterTightenLimit,
       rpcRateLimiterTightenLimit,
@@ -1724,8 +1730,11 @@ class QueryConfig {
       false,
       "When true, a positive rpc.ratelimiter.max_limit can only lower the "
       "function ceiling instead of replacing it: the smaller of the two "
-      "applies. Zero keeps its meaning, and the floor is unchanged. Ignored "
-      "when rpc.ratelimiter.hard_limit is non-negative. Default false.")
+      "applies. Zero keeps its meaning. Unless rpc.ratelimiter.min_limit is "
+      "set, the floor is at most the resulting ceiling times "
+      "rpc.ratelimiter.decrease_factor, so the first overload can still lower "
+      "a ceiling below the default floor. Ignored when "
+      "rpc.ratelimiter.hard_limit is non-negative. Default false.")
 
   /// Versioned hard ceiling for a backend's rate-limit capacity.
   VELOX_QUERY_CONFIG(

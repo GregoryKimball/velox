@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
@@ -117,20 +116,33 @@ class DictionaryEncoding
     //   alphabet: unique values, estimated as Trivial or FixedBitWidth, plus
     //             configured ALP/ALPRD for floating-point logical types.
     //   indices: one dictionary index per row, estimated as FixedBitWidth.
-    const auto& uniqueCounts = statistics.uniqueCounts().value();
-    const uint64_t uniqueCount = uniqueCounts.size();
-    const uint64_t indicesEncodingSize =
-        FixedBitWidthEncoding<uint32_t>::estimateSize(
-            rowCount,
-            /*minValue=*/0,
-            uniqueCount == 0 ? 0 : uniqueCount - 1,
-            options);
+    const uint64_t uniqueCount = statistics.uniqueCounts().value().size();
+    return kOuterEncodingSize +
+        estimateAlphabetSize(statistics, options, alphabetEncodingReadFactors) +
+        estimateIndicesSize(rowCount, uniqueCount, options);
+  }
 
-    const auto alphabetEncodingSize =
-        estimateAlphabetSize(statistics, options, alphabetEncodingReadFactors);
-    const uint64_t outerEncodingSize =
-        EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t);
-    return outerEncodingSize + alphabetEncodingSize + indicesEncodingSize;
+  /// Estimates Dictionary size for 'rowCount' integers drawn from
+  /// 'uniqueCount' unique values in ['minValue', 'maxValue'], without
+  /// statistics. Container encodings use it to price a child they have not
+  /// materialized. Matches estimateSize() for the same counts and range.
+  static uint64_t estimateIntegralSize(
+      uint64_t rowCount,
+      uint64_t uniqueCount,
+      physicalType minValue,
+      physicalType maxValue,
+      std::span<const std::pair<EncodingType, float>>
+          alphabetEncodingReadFactors,
+      const Encoding::Options& options) {
+    static_assert(isIntegralType<T>());
+    return kOuterEncodingSize +
+        estimateNumericAlphabetSize(
+               uniqueCount,
+               minValue,
+               maxValue,
+               alphabetEncodingReadFactors,
+               options) +
+        estimateIndicesSize(rowCount, uniqueCount, options);
   }
 
   std::string debugString(int offset) const final;
@@ -177,26 +189,12 @@ class DictionaryEncoding
           statistics.max().size(),
           options);
     } else {
-      auto alphabetEncodingSize = std::min(
-          TrivialEncoding<physicalType>::estimateSize(uniqueCount),
-          FixedBitWidthEncoding<physicalType>::estimateSize(
-              uniqueCount, statistics.min(), statistics.max(), options));
-      if constexpr (isIntegralType<T>() && !std::is_same_v<T, bool>) {
-        if (options.sortDictionaryAlphabet && uniqueCount > 1 &&
-            uniqueCount <= std::numeric_limits<uint32_t>::max() &&
-            hasEliasFanoCandidate(alphabetEncodingReadFactors)) {
-          const auto estimate =
-              EliasFanoEncoding<physicalType>::estimateNonDecreasingSize(
-                  static_cast<uint32_t>(uniqueCount),
-                  static_cast<uint64_t>(statistics.max()) -
-                      static_cast<uint64_t>(statistics.min()),
-                  options);
-          if (estimate.has_value()) {
-            alphabetEncodingSize =
-                std::min(alphabetEncodingSize, estimate.value());
-          }
-        }
-      }
+      auto alphabetEncodingSize = estimateNumericAlphabetSize(
+          uniqueCount,
+          statistics.min(),
+          statistics.max(),
+          alphabetEncodingReadFactors,
+          options);
       if constexpr (isFloatingPointType<T>()) {
         if (uniqueCount == 0) {
           return alphabetEncodingSize;
@@ -237,6 +235,50 @@ class DictionaryEncoding
     }
   }
 
+  // Estimates the numeric alphabet as Trivial or FixedBitWidth, or as
+  // EliasFano when the alphabet is sorted and EliasFano is a candidate.
+  static uint64_t estimateNumericAlphabetSize(
+      uint64_t uniqueCount,
+      physicalType minValue,
+      physicalType maxValue,
+      std::span<const std::pair<EncodingType, float>>
+          alphabetEncodingReadFactors,
+      const Encoding::Options& options) {
+    auto alphabetEncodingSize = std::min(
+        TrivialEncoding<physicalType>::estimateSize(uniqueCount),
+        FixedBitWidthEncoding<physicalType>::estimateSize(
+            uniqueCount, minValue, maxValue, options));
+    if constexpr (isIntegralType<T>() && !std::is_same_v<T, bool>) {
+      if (options.sortDictionaryAlphabet && uniqueCount > 1 &&
+          uniqueCount <= std::numeric_limits<uint32_t>::max() &&
+          hasEliasFanoCandidate(alphabetEncodingReadFactors)) {
+        const auto estimate =
+            EliasFanoEncoding<physicalType>::estimateNonDecreasingSize(
+                static_cast<uint32_t>(uniqueCount),
+                static_cast<uint64_t>(maxValue) -
+                    static_cast<uint64_t>(minValue),
+                options);
+        if (estimate.has_value()) {
+          alphabetEncodingSize =
+              std::min(alphabetEncodingSize, estimate.value());
+        }
+      }
+    }
+    return alphabetEncodingSize;
+  }
+
+  // Estimates the indices, one per row, as FixedBitWidth.
+  static uint64_t estimateIndicesSize(
+      uint64_t rowCount,
+      uint64_t uniqueCount,
+      const Encoding::Options& options) {
+    return FixedBitWidthEncoding<uint32_t>::estimateSize(
+        rowCount,
+        /*minValue=*/0,
+        uniqueCount == 0 ? 0 : uniqueCount - 1,
+        options);
+  }
+
   static bool hasEliasFanoCandidate(
       std::span<const std::pair<EncodingType, float>> candidates) {
     return std::any_of(
@@ -272,6 +314,10 @@ class DictionaryEncoding
     scanState.updateRawState();
     filterCacheInitialized_ = true;
   }
+
+  // The encoding prefix and the byte size of the alphabet encoding.
+  static constexpr uint64_t kOuterEncodingSize{
+      EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t)};
 
   Vector<T> alphabet_;
   std::unique_ptr<Encoding> indicesEncoding_;
@@ -356,9 +402,15 @@ void DictionaryEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
 
 namespace detail {
 
+/// Stores the dictionary indices that the index encoding decodes for the rows
+/// of a read into 'indices', at the position of each row among the rows of the
+/// read minus 'offset'.
 class DictionaryIndicesHook : public velox::ValueHook {
  public:
   static constexpr bool kSkipNulls = true;
+  /// Takes the bulk path of the index encodings, which addValues() supports, as
+  /// reads that extract into the reader do.
+  static constexpr bool kBulkFastPath = true;
 
   DictionaryIndicesHook(uint32_t* indices, vector_size_t offset)
       : indices_(indices), offset_(offset) {}
@@ -576,9 +628,11 @@ class FusedDictionaryIndicesHook : public velox::ValueHook {
 
   // Filter-only process() and processNull() add output rows without advancing
   // numValues(). Sync before anything that reads it, such as processBulk().
+  // numRows() is the recorded output rows, which is 0 without a row filter
+  // (e.g., AlwaysTrue).
   void syncFilterOnlyNumValues() {
     if constexpr (DictionaryVisitor::kFilterOnly) {
-      visitor_.reader().setNumValues(visitor_.reader().outputRows().size());
+      visitor_.reader().setNumValues(visitor_.reader().numRows());
     }
   }
 
@@ -896,20 +950,33 @@ std::string_view DictionaryEncoding<T>::encode(
   // in ascending physical order. Only integers are sorted: a floating-point
   // alphabet would sort by bit pattern rather than by value.
   if constexpr (isIntegralType<T>() && !std::is_same_v<T, bool>) {
-    if (options.sortDictionaryAlphabet && alphabetCount > 1) {
-      ScopedVector<uint32_t> order{alphabetCount, pool, options.bufferPool};
-      std::iota(order.begin(), order.end(), 0);
-      std::sort(order.begin(), order.end(), [&](uint32_t lhs, uint32_t rhs) {
-        return alphabet[lhs] < alphabet[rhs];
-      });
-      ScopedVector<uint32_t> rank{alphabetCount, pool, options.bufferPool};
-      ScopedVector<physicalType> sorted{
+    // An alphabet in first-occurrence order is often sorted already, such as
+    // one of timestamps, and then keeps its indices.
+    if (options.sortDictionaryAlphabet && alphabetCount > 1 &&
+        !std::is_sorted(alphabet.begin(), alphabet.end())) {
+      // Sorts each value together with its index from before the sort. rank
+      // then maps each index to the sorted position of its value. Values are
+      // distinct, so no two compare equal and the order is deterministic.
+      struct IndexedValue {
+        physicalType value;
+        uint32_t index;
+      };
+      ScopedVector<IndexedValue> indexedValues{
           alphabetCount, pool, options.bufferPool};
       for (uint32_t i = 0; i < alphabetCount; ++i) {
-        rank[order[i]] = i;
-        sorted[i] = alphabet[order[i]];
+        indexedValues[i] = {.value = alphabet[i], .index = i};
       }
-      std::copy(sorted.begin(), sorted.end(), alphabet.begin());
+      std::sort(
+          indexedValues.begin(),
+          indexedValues.end(),
+          [](const IndexedValue& lhs, const IndexedValue& rhs) {
+            return lhs.value < rhs.value;
+          });
+      ScopedVector<uint32_t> rank{alphabetCount, pool, options.bufferPool};
+      for (uint32_t i = 0; i < alphabetCount; ++i) {
+        alphabet[i] = indexedValues[i].value;
+        rank[indexedValues[i].index] = i;
+      }
       for (auto& index : indices) {
         index = rank[index];
       }

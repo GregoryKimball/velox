@@ -18,6 +18,7 @@
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+#include "velox/experimental/cudf/tests/utils/ThrowingFinishTraceCtx.h"
 
 #include "folly/synchronization/EventCount.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -148,7 +149,7 @@ TEST_F(HashJoinTest, countStarOverNonAstFilteredJoinWithZeroColumnOutput) {
        makeFlatVector<double>({2.0, 5.0, 1.0, 1.0})});
 
   // The cross-side CASE expression is not AST-supported, so this exercises
-  // filteredOutput() instead of the filteredOutputIndices() path.
+  // filteredOutput().
   auto plan = countStarOverZeroColumnHashJoinPlan(
       probe,
       build,
@@ -247,6 +248,24 @@ TEST_F(HashJoinTest, countStarOverJoinFilterCastingVarchar) {
   operatorTypes = joinOperatorTypes(
       "try_cast(t_val as double) > u_threshold * cast('1' as double)");
   EXPECT_NE(operatorTypes.find("Cudf"), std::string::npos) << operatorTypes;
+}
+
+TEST_F(HashJoinTest, countStarOverJoinFilterFoldingCustomComparisonType) {
+  auto probe = makeNamedRowVector(
+      "k", makeFlatVector<int64_t>({1969, 1970, 1971, 1972}));
+  auto build = makeNamedRowVector(
+      "u_k", makeFlatVector<int64_t>({1970, 1971, 1971, 1972}));
+
+  // from_unixtime() returns a TIMESTAMP WITH TIME ZONE, which provides custom
+  // comparison, but the filter folds to 'k > 1970' and stays on the GPU.
+  auto plan = countStarOverZeroColumnHashJoinPlan(
+      probe,
+      build,
+      core::JoinType::kInner,
+      "k > year(from_unixtime(0.0, 'UTC'))");
+
+  auto expected = makeRowVector({makeFlatVector<int64_t>({3})});
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 TEST_F(HashJoinTest, countStarOverLikeFilterSpanningBothSidesJoin) {
@@ -583,6 +602,56 @@ DEBUG_ONLY_TEST_F(HashJoinTest, releasesBatchedBuildInputsIncrementally) {
       .run();
 
   EXPECT_EQ(retainedInputBatches, std::vector<size_t>({2, 1, 0}));
+}
+
+DEBUG_ONLY_TEST_F(HashJoinTest, closeWaitsWhenBaseCloseThrows) {
+  std::atomic<int32_t> waitCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::cudf_velox::CudfHashJoinProbe::doClose::afterWaitForCompletion",
+      std::function<void(void*)>([&](void*) { ++waitCalls; }));
+
+  std::vector<RowVectorPtr> probeVectors;
+  for (int32_t b = 0; b < 10; ++b) {
+    auto column =
+        makeFlatVector<int32_t>(200, [b](auto row) { return b * 200 + row; });
+    probeVectors.push_back(makeRowVector({"t_k", "t_v"}, {column, column}));
+  }
+  auto buildColumn = makeFlatVector<int32_t>(200, [](auto row) { return row; });
+  auto build = makeRowVector({"u_k", "u_v"}, {buildColumn, buildColumn});
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values(probeVectors)
+          .hashJoin(
+              {"t_k"},
+              {"u_k"},
+              PlanBuilder(planNodeIdGenerator).values({build}).planNode(),
+              "t_v + u_v >= 0",
+              {"t_k", "u_k"},
+              core::JoinType::kRight)
+          .limit(0, 1, false)
+          .planNode();
+
+  std::atomic<int32_t> finishCalls{0};
+  auto queryCtx =
+      core::QueryCtx::Builder()
+          .executor(executor_.get())
+          .traceCtxProvider([&](core::QueryCtx&, const core::PlanFragment&) {
+            return std::make_unique<
+                cudf_velox::test_utils::ThrowingFinishTraceCtx>(
+                "CudfHashJoinProbe", finishCalls);
+          })
+          .build();
+
+  VELOX_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .config(core::QueryConfig::kQueryTraceEnabled, true)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "200")
+          .queryCtx(queryCtx)
+          .countResults(),
+      "injected trace finish failure");
+  ASSERT_GT(finishCalls.load(), 0);
+  ASSERT_GT(waitCalls.load(), 0);
 }
 
 TEST_P(MultiThreadedHashJoinTest, normalizedKey) {
@@ -2268,7 +2337,7 @@ TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithFilter) {
 }
 
 // Left join with a non-AST filter (lower() is not supported by cuDF AST)
-// and multiple build batches. Tests the filterFunc lambda match tracking path.
+// and multiple build batches. Tests match tracking through filteredOutput().
 TEST_P(MultiThreadedHashJoinTest, leftJoinBatchedBuildWithNonAstFilter) {
   auto& cudfConfig = cudf_velox::CudfConfig::getInstance();
   auto savedMin = cudfConfig.batchSizeMinThreshold;
@@ -3464,12 +3533,9 @@ TEST_F(HashJoinTest, nullAwareRightSemiProjectOverScan) {
   for (int i = 0; i < probes.size(); i++) {
     RowVectorPtr& probe = probes[i];
     RowVectorPtr& build = builds[i];
-    auto probeFile = writeToFile(probe);
+    auto probeFile = writeToFileAndDuckDb("t", probe);
 
-    auto buildFile = writeToFile(build);
-
-    createDuckDbTable("t", {probe});
-    createDuckDbTable("u", {build});
+    auto buildFile = writeToFileAndDuckDb("u", build);
 
     core::PlanNodeId probeScanId;
     core::PlanNodeId buildScanId;
@@ -4838,6 +4904,98 @@ TEST_F(HashJoinTest, innerJoinWithDatePlusIntervalFilter) {
       .run();
 }
 
+// EXISTS, NOT EXISTS and FULL OUTER JOIN over a date range ending at a constant
+// interval. AST cannot add an interval to a date, so the filter reads
+// plus(t_date, ...) from a precomputed probe column and plus(u_date, ...) from
+// a precomputed build column, which semi, anti and full joins must pass to
+// cuDF. For dates, t_date < u_date + 1 day equals u_date >= t_date in the
+// reference query.
+TEST_F(HashJoinTest, semiAntiAndFullJoinWithDatePlusConstantIntervalFilter) {
+  cudf_velox::registerPrestoFunctions(
+      cudf_velox::CudfConfig::getInstance().functionNamePrefix);
+
+  const auto baseDate = DATE()->toDays("2025-01-01");
+  std::vector<RowVectorPtr> probeVectors = makeBatches(2, [&](int32_t batch) {
+    return makeRowVector(
+        {"t_k", "t_date"},
+        {
+            makeFlatVector<int64_t>(50, [](auto row) { return row % 10; }),
+            makeFlatVector<int32_t>(
+                50,
+                [&](auto row) { return baseDate + row * 3 + batch; },
+                nullptr,
+                DATE()),
+        });
+  });
+  std::vector<RowVectorPtr> buildVectors = makeBatches(2, [&](int32_t batch) {
+    return makeRowVector(
+        {"u_k", "u_date"},
+        {
+            makeFlatVector<int64_t>(40, [](auto row) { return row % 10; }),
+            makeFlatVector<int32_t>(
+                40,
+                [&](auto row) { return baseDate + row * 5 + batch * 7; },
+                nullptr,
+                DATE()),
+        });
+  });
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  const std::string filter =
+      "t_date < plus(u_date, INTERVAL 1 DAYS) AND "
+      "u_date <= plus(t_date, INTERVAL 30 DAYS)";
+  const std::string matches =
+      "u.u_k = t.t_k AND u.u_date >= t.t_date "
+      "AND u.u_date <= t.t_date + INTERVAL 30 DAY";
+  struct Case {
+    core::JoinType joinType;
+    std::vector<std::string> outputLayout;
+    std::string reference;
+  };
+  const std::vector<Case> cases{
+      {
+          core::JoinType::kLeftSemiFilter,
+          {"t_k", "t_date"},
+          "SELECT t_k, t_date FROM t WHERE EXISTS (SELECT 1 FROM u WHERE " +
+              matches + ")",
+      },
+      {
+          core::JoinType::kRightSemiFilter,
+          {"u_k", "u_date"},
+          "SELECT u_k, u_date FROM u WHERE EXISTS (SELECT 1 FROM t WHERE " +
+              matches + ")",
+      },
+      {
+          core::JoinType::kAnti,
+          {"t_k", "t_date"},
+          "SELECT t_k, t_date FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE " +
+              matches + ")",
+      },
+      {
+          core::JoinType::kFull,
+          {"t_k", "t_date", "u_k", "u_date"},
+          "SELECT t.t_k, t.t_date, u.u_k, u.u_date FROM t FULL OUTER JOIN u "
+          "ON " +
+              matches,
+      },
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(core::JoinTypeName::toName(testCase.joinType));
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .injectSpill(false)
+        .probeKeys({"t_k"})
+        .probeVectors(std::vector<RowVectorPtr>(probeVectors))
+        .buildKeys({"u_k"})
+        .buildVectors(std::vector<RowVectorPtr>(buildVectors))
+        .joinType(testCase.joinType)
+        .joinFilter(filter)
+        .joinOutputLayout(std::vector<std::string>(testCase.outputLayout))
+        .referenceQuery(testCase.reference)
+        .run();
+  }
+}
+
 // TODO: try to parallelize the following test cases if possible.
 TEST_F(HashJoinTest, memory) {
   // Measures memory allocation in a 1:n hash join followed by
@@ -4894,36 +5052,17 @@ TEST_F(HashJoinTest, DISABLED_lazyVectors) {
                  10'000, [](auto row) { return row % 31; })});
       });
 
-  std::vector<std::shared_ptr<TempFilePath>> tempFiles;
-
-  for (const auto& probeVector : probeVectors) {
-    tempFiles.push_back(writeToFile(probeVector));
-  }
+  const auto probeFiles = writeToFiles(probeVectors);
   createDuckDbTable("t", probeVectors);
 
-  for (const auto& buildVector : buildVectors) {
-    tempFiles.push_back(writeToFile(buildVector));
-  }
+  const auto buildFiles = writeToFiles(buildVectors);
   createDuckDbTable("u", buildVectors);
 
   auto makeInputSplits = [&](const core::PlanNodeId& probeScanId,
                              const core::PlanNodeId& buildScanId) {
     return [&] {
-      std::vector<exec::Split> probeSplits;
-      for (int i = 0; i < probeVectors.size(); ++i) {
-        probeSplits.push_back(
-            exec::Split(makeHiveConnectorSplit(tempFiles[i]->getPath())));
-      }
-      std::vector<exec::Split> buildSplits;
-      for (int i = 0; i < buildVectors.size(); ++i) {
-        buildSplits.push_back(
-            exec::Split(makeHiveConnectorSplit(
-                tempFiles[probeSplits.size() + i]->getPath())));
-      }
-      SplitInput splits;
-      splits.emplace(probeScanId, probeSplits);
-      splits.emplace(buildScanId, buildSplits);
-      return splits;
+      return makeSplitInput(
+          {probeScanId, buildScanId}, {probeFiles, buildFiles});
     };
   };
 

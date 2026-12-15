@@ -143,6 +143,7 @@ bool isStringCompatible(EncodingType encodingType) {
     case EncodingType::Dictionary:
     case EncodingType::RLE:
     case EncodingType::Fsst:
+    case EncodingType::MainlyInteger:
       return true;
     default:
       return false;
@@ -215,7 +216,8 @@ constexpr uint64_t kMinPairFiles = 10;
 // Encodings EncodingSizeEstimation can decline on the values rather than on
 // the stream type alone: Constant needs a single-valued stream, DeltaBlock a
 // per-block non-decreasing one, Sequence an arithmetic progression, Huffman an
-// alphabet of at least two values, Reversed values that mostly descend.
+// alphabet of at least two values, Reversed values that mostly descend,
+// MainlyInteger values that are mostly integers.
 // Whether they land is therefore a property of the data draw rather than of
 // the schema, so unappliedPairs() reports them but does not demand them.
 bool hasDataPrecondition(EncodingType encodingType) {
@@ -225,6 +227,7 @@ bool hasDataPrecondition(EncodingType encodingType) {
       encodingType == EncodingType::PartitionedEliasFano ||
       encodingType == EncodingType::Sequence ||
       encodingType == EncodingType::Reversed ||
+      encodingType == EncodingType::MainlyInteger ||
       encodingType == EncodingType::Huffman;
 }
 
@@ -1021,6 +1024,30 @@ void makeSymbolRich(
   }
 }
 
+// Rewrites most non-null strings to canonical int64 spellings so MainlyInteger
+// passes its integer-majority estimate. Keeps random exception rows and nulls.
+void makeMostlyInteger(
+    velox::FlatVector<velox::StringView>* vector,
+    FuzzerGenerator& rng) {
+  static constexpr auto kBoundaryValues = std::to_array<int64_t>({
+      0,
+      -1,
+      1,
+      std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::max(),
+  });
+  for (velox::vector_size_t i = 0; i < vector->size(); ++i) {
+    if (vector->isNullAt(i) || folly::Random::oneIn(10, rng)) {
+      continue;
+    }
+    const auto value = folly::Random::oneIn(8, rng)
+        ? kBoundaryValues[folly::Random::rand32(kBoundaryValues.size(), rng)]
+        : std::bit_cast<int64_t>(folly::Random::rand64(rng));
+    const auto spelled = fmt::format("{}", value);
+    vector->set(i, velox::StringView(spelled));
+  }
+}
+
 // Rewrites string columns to representative capping JSON payloads. Generic
 // VectorFuzzer strings do not cover the numeric-key and array-cardinality
 // patterns that drive encoding behavior for these production JSON columns.
@@ -1118,15 +1145,6 @@ void makeMonotonic(
   }
 }
 
-// The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
-// reaches the writer as Int64 but is left alone: its Velox representation is
-// not a plain integer.
-bool isIntegerKind(velox::TypeKind kind) {
-  return kind == velox::TypeKind::TINYINT ||
-      kind == velox::TypeKind::SMALLINT || kind == velox::TypeKind::INTEGER ||
-      kind == velox::TypeKind::BIGINT;
-}
-
 // Lowest value the kind can hold, so a non-decreasing column starts at the
 // bottom of its range instead of saturating a few hundred rows in.
 int64_t minValueOf(velox::TypeKind kind) {
@@ -1155,6 +1173,7 @@ enum class ColumnShape {
   kNonDecreasing,
   kNonIncreasing,
   kCappingJson,
+  kMostlyInteger,
   kSharedPrefixes,
   // Nulls every row of every other batch, so a chunk cut at a batch boundary
   // is fully null. Nulling the whole column would not: the writer omits a
@@ -1177,8 +1196,10 @@ std::vector<ColumnShape> drawColumnShapes(
     } else if (folly::Random::oneIn(5, rng)) {
       shapes.push_back(ColumnShape::kConstant);
     } else if (
-        isIntegerKind(schema->childAt(i)->kind()) &&
-        folly::Random::oneIn(4, rng)) {
+        // The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
+        // reaches the writer as Int64 but is left alone: its Velox
+        // representation is not a plain integer.
+        schema->childAt(i)->isIntegralKind() && folly::Random::oneIn(4, rng)) {
       shapes.push_back(
           folly::Random::oneIn(2, rng) ? ColumnShape::kNonDecreasing
                                        : ColumnShape::kNonIncreasing);
@@ -1186,6 +1207,10 @@ std::vector<ColumnShape> drawColumnShapes(
         schema->childAt(i)->kind() == velox::TypeKind::VARCHAR &&
         folly::Random::oneIn(2, rng)) {
       shapes.push_back(ColumnShape::kCappingJson);
+    } else if (
+        schema->childAt(i)->kind() == velox::TypeKind::VARCHAR &&
+        folly::Random::oneIn(2, rng)) {
+      shapes.push_back(ColumnShape::kMostlyInteger);
     } else if (
         (schema->childAt(i)->kind() == velox::TypeKind::REAL ||
          schema->childAt(i)->kind() == velox::TypeKind::DOUBLE) &&
@@ -1321,6 +1346,8 @@ void applyEncodingFriendlyShapes(
         } else if (makeJson) {
           makeCappingJson(
               child->asFlatVector<velox::StringView>(), rowOffset, rng);
+        } else if (shapes.at(childIndex) == ColumnShape::kMostlyInteger) {
+          makeMostlyInteger(child->asFlatVector<velox::StringView>(), rng);
         } else {
           makeSymbolRich(child->asFlatVector<velox::StringView>(), rng);
         }
@@ -2678,11 +2705,10 @@ void NimbleWriterFuzzer::readAndVerify(
     auto scanSpec = std::make_shared<velox::common::ScanSpec>("root");
     scanSpec->addAllChildFields(*schema);
 
-    velox::dwio::common::ReaderOptions readerOptions(leafPool_.get());
+    velox::dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
     readerOptions.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
     readerOptions.setMetadataIoStats(
         std::make_shared<velox::io::IoStatistics>());
-    readerOptions.setScanSpec(scanSpec);
     auto reader = factory->createReader(
         std::make_unique<velox::dwio::common::BufferedInput>(
             readFile, velox::FileIoContext{.pool = leafPool_.get()}),
@@ -2690,8 +2716,11 @@ void NimbleWriterFuzzer::readAndVerify(
     checkSchema(*reader->rowType());
 
     velox::dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(schema);
+
+    // Covers the reads that nimble_scan_fast_path turns on, such as Constant
+    // chunks read in bulk.
+    rowOptions.setNimbleScanFastPath(true);
     auto rowReader = reader->createRowReader(rowOptions);
 
     auto result = velox::BaseVector::create(schema, 0, leafPool_.get());
@@ -3427,10 +3456,9 @@ void NimbleWriterFuzzer::verifyPointLookup(
   }
 
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
-  velox::dwio::common::ReaderOptions readerOptions(leafPool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
   readerOptions.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
   readerOptions.setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
-  readerOptions.setScanSpec(scanSpec);
   readerOptions.setNimbleLazyFileStats(lazyFileStats);
   auto reader =
       velox::dwio::common::getReaderFactory(
@@ -3451,8 +3479,11 @@ void NimbleWriterFuzzer::verifyPointLookup(
       fileStatsMode,
       options_.seed);
   velox::dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   rowOptions.setRequestedType(schema);
+
+  // Covers the reads that nimble_scan_fast_path turns on: a Constant chunk's
+  // filter is tested once, and an IS NULL filter reads only the null bits.
+  rowOptions.setNimbleScanFastPath(true);
   auto rowReader = reader->createRowReader(rowOptions);
 
   size_t numRowsRead{0};
@@ -3721,7 +3752,7 @@ bool NimbleWriterFuzzer::verifyEncodedColumn(
                 leafPool_.get(),
                 column->size(),
                 [&](auto i) {
-                  const auto value =
+                  const auto& value =
                       column
                           ->asUnchecked<velox::FlatVector<velox::StringView>>()
                           ->valueAt(i);
@@ -3822,8 +3853,8 @@ void NimbleWriterFuzzer::run() {
   velox::VectorFuzzer vectorFuzzer(
       fuzzerOptions, leafPool_.get(), folly::Random::rand32(rng));
 
-  // Two thirds of iterations bias scalar columns toward ALP, ALPRD and FSST
-  // shapes; the rest stay purely random so the generic encodings
+  // Two thirds of iterations bias scalar columns toward ALP, ALPRD, FSST and
+  // MainlyInteger shapes; the rest stay purely random so the generic encodings
   // keep seeing adversarial input.
   const bool shapeForEncodings = !folly::Random::oneIn(3, rng);
   const auto columnShapes = drawColumnShapes(schema, rng);

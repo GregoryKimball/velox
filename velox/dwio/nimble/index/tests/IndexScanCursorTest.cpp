@@ -417,7 +417,7 @@ TEST_P(IndexScanCursorTest, rejectsChecksumVerificationChangeDuringAScan) {
   auto cursor = makeCursor();
   cursor->setVerifyStreamChecksums(true);
   EXPECT_EQ(cursor->seekToFirst(), std::optional<RowRange>(RowRange{0, 12}));
-  NIMBLE_ASSERT_THROW(
+  NIMBLE_ASSERT_USER_THROW(
       cursor->setVerifyStreamChecksums(false),
       "Stream checksum verification must not change during a scan");
 
@@ -486,7 +486,8 @@ TEST_P(IndexScanCursorTest, returnsCallerScratchEncodingOptions) {
 
 TEST_P(IndexScanCursorTest, releasesSelectiveReaderStripeOwnership) {
   writeResumeKeyTestData(/*rowsPerBatch=*/4, /*numBatches=*/1);
-  velox::dwio::common::ReaderOptions options(leafPool_.get());
+  velox::dwio::common::ReaderOptions options(
+      leafPool_.get(), /*scanSpec=*/nullptr);
   configureReaderOptions(
       options,
       /*setDataIoStats=*/true,

@@ -32,8 +32,10 @@ class ParquetReaderWideningTest : public ParquetTestBase {
   /// Builds widening/narrowing ReaderOptions from the default options.
   dwio::common::ReaderOptions makeWideningReaderOptions(
       const RowTypePtr& readSchema,
-      bool allowInt32Narrowing = false) const {
-    auto opts = makeDefaultReaderOptions();
+      bool allowInt32Narrowing = false,
+      std::shared_ptr<common::ScanSpec> scanSpec = nullptr) const {
+    auto opts = makeDefaultReaderOptions(
+        scanSpec ? std::move(scanSpec) : makeScanSpec(readSchema));
     opts.setFileSchema(readSchema);
     auto parquetOptions = std::make_shared<ParquetReaderOptions>();
     parquetOptions->setAllowInt32Narrowing(allowInt32Narrowing);
@@ -78,13 +80,13 @@ class ParquetReaderWideningTest : public ParquetTestBase {
       const RowVectorPtr& expected,
       bool allowInt32Narrowing = false) {
     auto* sink = write(writeData);
-    auto reader = createReaderInMemory(
-        *sink, makeWideningReaderOptions(readSchema, allowInt32Narrowing));
-    auto rowReaderOpts = makeRowReaderOpts(readSchema);
     auto scanSpec = makeScanSpec(readSchema);
     auto* child = scanSpec->getOrCreateChild(common::Subfield("col"));
     child->setFilter(std::move(filter));
-    rowReaderOpts.setScanSpec(scanSpec);
+    auto readerOptions =
+        makeWideningReaderOptions(readSchema, allowInt32Narrowing, scanSpec);
+    auto reader = createReaderInMemory(*sink, readerOptions);
+    auto rowReaderOpts = makeRowReaderOpts(readSchema);
     auto rowReader = reader->createRowReader(rowReaderOpts);
     assertReadWithReaderAndExpected(
         readSchema, *rowReader, expected, *leafPool_);
@@ -232,20 +234,13 @@ void FloatToDoubleEvolutionTest::runFloatToDoubleScenario(
 
   RowTypePtr readSchema = ROW({"float_col", "id"}, {DOUBLE(), BIGINT()});
 
-  auto readerOptions = makeWideningReaderOptions(readSchema);
+  auto scanSpec = makeScanSpec(readSchema);
+  auto readerOptions = makeWideningReaderOptions(readSchema, false, scanSpec);
 
   std::string dataBuf(sinkPtr->data(), sinkPtr->size());
   auto file = std::make_shared<InMemoryReadFile>(std::move(dataBuf));
   auto buffer = std::make_unique<dwio::common::BufferedInput>(
       file, FileIoContext{.pool = &readerOptions.memoryPool()});
-  auto reader =
-      std::make_unique<ParquetReader>(std::move(buffer), readerOptions);
-
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.select(
-      std::make_shared<facebook::velox::dwio::common::ColumnSelector>(
-          readSchema, readSchema->names()));
-  auto scanSpec = makeScanSpec(readSchema);
 
   // Apply IsNull or IsNotNull filter if specified
   switch (spec.filter) {
@@ -254,13 +249,13 @@ void FloatToDoubleEvolutionTest::runFloatToDoubleScenario(
     case FloatToDoubleFilter::kIsNull: {
       auto* floatChild =
           scanSpec->getOrCreateChild(common::Subfield("float_col"));
-      floatChild->setFilter(exec::isNull());
+      floatChild->setFilter(Filter::isNull());
       break;
     }
     case FloatToDoubleFilter::kIsNotNull: {
       auto* floatChild =
           scanSpec->getOrCreateChild(common::Subfield("float_col"));
-      floatChild->setFilter(exec::isNotNull());
+      floatChild->setFilter(Filter::isNotNull());
       break;
     }
     case FloatToDoubleFilter::kGreaterThanOrEqual: {
@@ -268,7 +263,7 @@ void FloatToDoubleEvolutionTest::runFloatToDoubleScenario(
       auto* floatChild =
           scanSpec->getOrCreateChild(common::Subfield("float_col"));
       floatChild->setFilter(
-          exec::greaterThanOrEqualDouble(spec.filterValue.value()));
+          Filter::greaterThanOrEqualDouble(spec.filterValue.value()));
       break;
     }
     case FloatToDoubleFilter::kMultiRange: {
@@ -278,14 +273,19 @@ void FloatToDoubleEvolutionTest::runFloatToDoubleScenario(
           scanSpec->getOrCreateChild(common::Subfield("float_col"));
       // Create a MultiRange filter: a < lower OR a > upper
       floatChild->setFilter(
-          exec::orFilter(
-              exec::lessThanDouble(spec.filterLowerValue.value()),
-              exec::greaterThanDouble(spec.filterUpperValue.value())));
+          Filter::orFilter(
+              Filter::lessThanDouble(spec.filterLowerValue.value()),
+              Filter::greaterThanDouble(spec.filterUpperValue.value())));
       break;
     }
   }
 
-  rowReaderOpts.setScanSpec(scanSpec);
+  RowReaderOptions rowReaderOpts;
+  rowReaderOpts.select(
+      std::make_shared<facebook::velox::dwio::common::ColumnSelector>(
+          readSchema, readSchema->names()));
+  auto reader =
+      std::make_unique<ParquetReader>(std::move(buffer), readerOptions);
   auto rowReader = reader->createRowReader(rowReaderOpts);
 
   std::vector<bool> deletedFlags(numRows, false);
@@ -501,7 +501,6 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtc) {
          }) {
       SCOPED_TRACE(static_cast<int>(precision));
       auto rowReaderOptions = makeRowReaderOpts(readSchema);
-      rowReaderOptions.setScanSpec(makeScanSpec(readSchema));
       rowReaderOptions.setTimestampPrecision(precision);
       auto precisionReader = createReaderInMemory(*sink, readerOptions);
       auto rowReader = precisionReader->createRowReader(rowReaderOptions);
@@ -511,7 +510,6 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtc) {
 
     const auto timestampSchema = ROW("col", TIMESTAMP());
     auto timestampOptions = makeRowReaderOpts(timestampSchema);
-    timestampOptions.setScanSpec(makeScanSpec(timestampSchema));
     VELOX_ASSERT_THROW(
         reader->createRowReader(timestampOptions),
         "Converted type DATE is not allowed for requested type TIMESTAMP for file column 'col'");
@@ -563,8 +561,8 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcFilters) {
   }
   const auto readSchema = ROW("col", TIMESTAMP_UTC());
   std::vector<std::pair<std::unique_ptr<Filter>, uint64_t>> filters;
-  filters.emplace_back(exec::isNull(), 5);
-  filters.emplace_back(exec::isNotNull(), 1);
+  filters.emplace_back(Filter::isNull(), 5);
+  filters.emplace_back(Filter::isNotNull(), 1);
   for (bool nullAllowed : {false, true}) {
     filters.emplace_back(
         std::make_unique<TimestampRange>(
@@ -582,7 +580,7 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcFilters) {
         5);
   }
   filters.emplace_back(
-      exec::orFilter(
+      Filter::orFilter(
           std::make_unique<TimestampRange>(
               Timestamp(-86'400, 0), Timestamp(-86'400, 0), false),
           std::make_unique<TimestampRange>(
@@ -645,9 +643,8 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcFilters) {
         auto scanSpec = makeScanSpec(readSchema);
         scanSpec->childByName("col")->setFilter(filter->clone());
         auto rowReaderOptions = makeRowReaderOpts(readSchema);
-        rowReaderOptions.setScanSpec(scanSpec);
-        auto reader =
-            createReaderInMemory(*sink, makeWideningReaderOptions(readSchema));
+        auto reader = createReaderInMemory(
+            *sink, makeWideningReaderOptions(readSchema, false, scanSpec));
         ASSERT_EQ(reader->fileMetaData().numRowGroups(), days.size());
         auto rowReader = reader->createRowReader(rowReaderOptions);
         VectorPtr result = BaseVector::create(readSchema, 0, leafPool_.get());
@@ -697,18 +694,17 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcDeltaPageBoundaries) {
     auto* sink = write(data, writerOptions);
     for (auto batchSize : {127, 128, 1'024}) {
       SCOPED_TRACE(batchSize);
-      auto reader =
-          createReaderInMemory(*sink, makeWideningReaderOptions(readSchema));
+      auto scanSpec = makeScanSpec(readSchema);
+      scanSpec->childByName("id")->setFilter(
+          Filter::in({3, 31, 32, 127, 128, 255, 1'001, 2'047, 4'095}));
+      scanSpec->childByName("col")->setFilter(
+          Filter::between(Timestamp(-86'400, 1), Timestamp(4'320'000, 0)));
+      auto reader = createReaderInMemory(
+          *sink, makeWideningReaderOptions(readSchema, false, scanSpec));
       EXPECT_THAT(
           reader->fileMetaData().rowGroup(0).columnChunk(1).encodings(),
           testing::Contains(thrift::Encoding::DELTA_BINARY_PACKED));
-      auto scanSpec = makeScanSpec(readSchema);
-      scanSpec->childByName("id")->setFilter(
-          exec::in({3, 31, 32, 127, 128, 255, 1'001, 2'047, 4'095}));
-      scanSpec->childByName("col")->setFilter(
-          exec::between(Timestamp(-86'400, 1), Timestamp(4'320'000, 0)));
       auto rowOptions = makeRowReaderOpts(readSchema);
-      rowOptions.setScanSpec(scanSpec);
       auto rowReader = reader->createRowReader(rowOptions);
       VectorPtr result = BaseVector::create(readSchema, 0, leafPool_.get());
       vector_size_t total = 0;
@@ -756,12 +752,12 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcOverflow) {
           int64_t{date} * Timestamp::kSecondsInDay);
       std::vector<std::unique_ptr<Filter>> filters;
       filters.push_back(nullptr);
-      filters.push_back(exec::greaterThanOrEqual(Timestamp(0, 0)));
-      filters.push_back(exec::between(Timestamp(-2, 0), Timestamp(-1, 0)));
+      filters.push_back(Filter::greaterThanOrEqual(Timestamp(0, 0)));
+      filters.push_back(Filter::between(Timestamp(-2, 0), Timestamp(-1, 0)));
       filters.push_back(
-          exec::orFilter(
-              exec::between(Timestamp(1, 0), Timestamp(2, 0)),
-              exec::between(Timestamp(3, 0), Timestamp(4, 0))));
+          Filter::orFilter(
+              Filter::between(Timestamp(1, 0), Timestamp(2, 0)),
+              Filter::between(Timestamp(3, 0), Timestamp(4, 0))));
 
       for (const auto& filter : filters) {
         SCOPED_TRACE(filter ? filter->toString() : "no filter");
@@ -770,8 +766,11 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcOverflow) {
             continue;
           }
           SCOPED_TRACE(projectOut);
+          auto scanSpec = makeScanSpec(readSchema);
+          auto* column = scanSpec->childByName("col");
+          column->setProjectOut(projectOut);
           auto reader = createReaderInMemory(
-              *sink, makeWideningReaderOptions(readSchema));
+              *sink, makeWideningReaderOptions(readSchema, false, scanSpec));
           auto statistics = reader->columnStatistics(
               reader->typeWithId()->childByName("col")->id());
           auto* timestampStatistics =
@@ -779,15 +778,11 @@ TEST_F(ParquetReaderWideningTest, dateToTimestampUtcOverflow) {
           ASSERT_NE(timestampStatistics, nullptr);
           EXPECT_FALSE(timestampStatistics->getMinimum().has_value());
           EXPECT_FALSE(timestampStatistics->getMaximum().has_value());
-          auto scanSpec = makeScanSpec(readSchema);
-          auto* column = scanSpec->childByName("col");
-          column->setProjectOut(projectOut);
           if (filter) {
             column->setFilter(filter->clone());
             EXPECT_TRUE(common::testFilters(*scanSpec, *reader));
           }
           auto rowOptions = makeRowReaderOpts(readSchema);
-          rowOptions.setScanSpec(scanSpec);
           rowOptions.setTimestampPrecision(TimestampPrecision::kMicroseconds);
           auto rowReader = reader->createRowReader(rowOptions);
           VectorPtr result = BaseVector::create(
@@ -1457,7 +1452,7 @@ TEST_F(ParquetReaderWideningTest, allowInt32Narrowing) {
   auto* sink = write(data);
 
   // Default: flag is false.
-  auto readerOptions = makeDefaultReaderOptions();
+  auto readerOptions = makeDefaultReaderOptions(makeScanSpec(data->rowType()));
   auto parquetOptions = std::make_shared<ParquetReaderOptions>();
   ASSERT_FALSE(parquetOptions->allowInt32Narrowing());
   readerOptions.setFormatSpecificOptions(parquetOptions);
@@ -1567,7 +1562,10 @@ TEST_F(ParquetReaderWideningTest, tinyintToSmallintWideningWithFilter) {
   auto expected =
       makeNamedRowVector("col", makeFlatVector<int16_t>({0, 10, 50, 127}));
   assertWideningWithFilter(
-      writeData, ROW("col", SMALLINT()), exec::greaterThanOrEqual(0), expected);
+      writeData,
+      ROW("col", SMALLINT()),
+      Filter::greaterThanOrEqual(0),
+      expected);
 }
 
 TEST_F(ParquetReaderWideningTest, tinyintToIntegerWideningWithFilter) {
@@ -1576,7 +1574,10 @@ TEST_F(ParquetReaderWideningTest, tinyintToIntegerWideningWithFilter) {
   auto expected =
       makeNamedRowVector("col", makeFlatVector<int32_t>({0, 10, 50, 127}));
   assertWideningWithFilter(
-      writeData, ROW("col", INTEGER()), exec::greaterThanOrEqual(0), expected);
+      writeData,
+      ROW("col", INTEGER()),
+      Filter::greaterThanOrEqual(0),
+      expected);
 }
 
 TEST_F(ParquetReaderWideningTest, shortToIntegerWideningWithFilter) {
@@ -1585,7 +1586,10 @@ TEST_F(ParquetReaderWideningTest, shortToIntegerWideningWithFilter) {
   auto expected =
       makeNamedRowVector("col", makeFlatVector<int32_t>({50, 100, 32'767}));
   assertWideningWithFilter(
-      writeData, ROW("col", INTEGER()), exec::greaterThanOrEqual(50), expected);
+      writeData,
+      ROW("col", INTEGER()),
+      Filter::greaterThanOrEqual(50),
+      expected);
 }
 
 TEST_F(ParquetReaderWideningTest, intToBigintWideningWithFilter) {
@@ -1594,7 +1598,10 @@ TEST_F(ParquetReaderWideningTest, intToBigintWideningWithFilter) {
   auto expected =
       makeNamedRowVector("col", makeFlatVector<int64_t>({50, 100, 2'000'000}));
   assertWideningWithFilter(
-      writeData, ROW("col", BIGINT()), exec::greaterThanOrEqual(50), expected);
+      writeData,
+      ROW("col", BIGINT()),
+      Filter::greaterThanOrEqual(50),
+      expected);
 }
 
 // INT -> DOUBLE widening + filter.
@@ -1605,7 +1612,10 @@ TEST_F(ParquetReaderWideningTest, intToDoubleWideningWithFilter) {
       makeNamedRowVector("col", makeFlatVector<double>({50.0, 100.0}));
   // BigintRange filter.
   assertWideningWithFilter(
-      writeData, ROW("col", DOUBLE()), exec::greaterThanOrEqual(50), expected);
+      writeData,
+      ROW("col", DOUBLE()),
+      Filter::greaterThanOrEqual(50),
+      expected);
 }
 
 TEST_F(ParquetReaderWideningTest, tinyintToDoubleWideningWithFilter) {
@@ -1614,7 +1624,7 @@ TEST_F(ParquetReaderWideningTest, tinyintToDoubleWideningWithFilter) {
   auto expected =
       makeNamedRowVector("col", makeFlatVector<double>({0.0, 10.0, 50.0}));
   assertWideningWithFilter(
-      writeData, ROW("col", DOUBLE()), exec::greaterThanOrEqual(0), expected);
+      writeData, ROW("col", DOUBLE()), Filter::greaterThanOrEqual(0), expected);
 }
 
 // INT -> Decimal widening + filter.
@@ -1625,7 +1635,7 @@ TEST_F(ParquetReaderWideningTest, intToDecimalWideningWithFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DECIMAL(10, 0)),
-      exec::greaterThanOrEqual(50),
+      Filter::greaterThanOrEqual(50),
       makeNamedRowVector(
           "col", makeFlatVector<int64_t>({50, 100}, DECIMAL(10, 0))));
 }
@@ -1639,7 +1649,7 @@ TEST_F(ParquetReaderWideningTest, decimalShortToShortWideningWithFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DECIMAL(10, 2)),
-      exec::greaterThanOrEqual(5'000),
+      Filter::greaterThanOrEqual(5'000),
       makeNamedRowVector(
           "col", makeFlatVector<int64_t>({5'000, 10'000}, DECIMAL(10, 2))));
 }
@@ -1668,14 +1678,14 @@ TEST_F(ParquetReaderWideningTest, intToBigintWideningNullFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", BIGINT()),
-      exec::isNull(),
+      Filter::isNull(),
       makeNamedRowVector(
           "col",
           makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt})));
   assertWideningWithFilter(
       writeData,
       ROW("col", BIGINT()),
-      exec::isNotNull(),
+      Filter::isNotNull(),
       makeNamedRowVector("col", makeFlatVector<int64_t>({0, 50})));
 }
 
@@ -1686,13 +1696,13 @@ TEST_F(ParquetReaderWideningTest, intToDoubleWideningNullFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DOUBLE()),
-      exec::isNull(),
+      Filter::isNull(),
       makeNamedRowVector(
           "col", makeNullableFlatVector<double>({std::nullopt, std::nullopt})));
   assertWideningWithFilter(
       writeData,
       ROW("col", DOUBLE()),
-      exec::isNotNull(),
+      Filter::isNotNull(),
       makeNamedRowVector("col", makeFlatVector<double>({0.0, 50.0})));
 }
 
@@ -1703,7 +1713,7 @@ TEST_F(ParquetReaderWideningTest, intToDecimalScale0NullFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DECIMAL(10, 0)),
-      exec::isNull(),
+      Filter::isNull(),
       makeNamedRowVector(
           "col",
           makeNullableFlatVector<int64_t>(
@@ -1711,7 +1721,7 @@ TEST_F(ParquetReaderWideningTest, intToDecimalScale0NullFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DECIMAL(10, 0)),
-      exec::isNotNull(),
+      Filter::isNotNull(),
       makeNamedRowVector(
           "col", makeFlatVector<int64_t>({0, 50}, DECIMAL(10, 0))));
 }
@@ -1724,7 +1734,7 @@ TEST_F(ParquetReaderWideningTest, decimalPrecisionOnlyNullFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DECIMAL(10, 2)),
-      exec::isNull(),
+      Filter::isNull(),
       makeNamedRowVector(
           "col",
           makeNullableFlatVector<int64_t>(
@@ -1732,7 +1742,7 @@ TEST_F(ParquetReaderWideningTest, decimalPrecisionOnlyNullFilter) {
   assertWideningWithFilter(
       writeData,
       ROW("col", DECIMAL(10, 2)),
-      exec::isNotNull(),
+      Filter::isNotNull(),
       makeNamedRowVector(
           "col", makeFlatVector<int64_t>({1'000, 5'000}, DECIMAL(10, 2))));
 }

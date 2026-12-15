@@ -16,6 +16,7 @@
 
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/VectorFunction.h"
@@ -174,23 +175,29 @@ TEST_F(InTest, string) {
 }
 
 TEST_F(InTest, timestamp) {
-  EXPECT_EQ(
-      in<Timestamp>(Timestamp(0, 0), {Timestamp(1, 0), std::nullopt}),
-      std::nullopt);
-  EXPECT_EQ(
-      in<Timestamp>(Timestamp(0, 0), {Timestamp(0, 0), Timestamp()}), true);
+  for (const auto& type : std::vector<TypePtr>{TIMESTAMP(), TIMESTAMP_UTC()}) {
+    SCOPED_TRACE(type->toString());
+    EXPECT_EQ(
+        in<Timestamp>(Timestamp(0, 0), {Timestamp(1, 0), std::nullopt}, type),
+        std::nullopt);
+    EXPECT_EQ(
+        in<Timestamp>(Timestamp(0, 0), {Timestamp(0, 0), Timestamp()}, type),
+        true);
 
-  // The precision of Spark 'in' is microseconds.
-  EXPECT_EQ(
-      in<Timestamp>(
-          Timestamp(0, 123'456'000),
-          {Timestamp(0, 123'000'000), Timestamp(0, 123'123'000)}),
-      false);
-  EXPECT_EQ(
-      in<Timestamp>(
-          Timestamp(0, 123'456'789),
-          {Timestamp(0, 123'456'000), Timestamp(0, 123'456'123)}),
-      true);
+    // The precision of Spark 'in' is microseconds.
+    EXPECT_EQ(
+        in<Timestamp>(
+            Timestamp(0, 123'456'000),
+            {Timestamp(0, 123'000'000), Timestamp(0, 123'123'000)},
+            type),
+        false);
+    EXPECT_EQ(
+        in<Timestamp>(
+            Timestamp(0, 123'456'789),
+            {Timestamp(0, 123'456'000), Timestamp(0, 123'456'123)},
+            type),
+        true);
+  }
 }
 
 TEST_F(InTest, date) {
@@ -251,6 +258,16 @@ TEST_F(InTest, const) {
   EXPECT_EQ(eval("5 in (1, 2)"), false);
   EXPECT_EQ(eval("1 in (1, 2)"), true);
   EXPECT_EQ(eval("1 in (1, 2)"), true);
+}
+
+TEST_F(InTest, nonConstantList) {
+  const auto data = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, 2, std::nullopt}),
+      makeArrayVector<int64_t>({{1}, {3}, {}}),
+  });
+  VELOX_ASSERT_USER_THROW(
+      evaluate("\"in\"(c0, c1)", data),
+      "Argument must be constant: in, position 2");
 }
 
 /// Test IN applied to first argument that is dictionary encoded, but has the

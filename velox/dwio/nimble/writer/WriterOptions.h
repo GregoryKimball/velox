@@ -18,6 +18,7 @@
 #include "folly/container/F14Map.h"
 #include "folly/container/F14Set.h"
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/MetricsLogger.h"
 #include "velox/dwio/nimble/common/NimbleConfig.h"
 #include "velox/dwio/nimble/common/SharedDictionaryConfig.h"
@@ -58,6 +59,7 @@ struct WriterOptions {
         .blockBitPackingBlockSize = blockBitPackingBlockSize,
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
+        .mainlyConstantNestedEstimate = mainlyConstantNestedEstimate,
         .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
         .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
         .fixedBitWidthTypedLanesOpenzlLevel =
@@ -249,9 +251,10 @@ struct WriterOptions {
   bool skipConstantFlatMapInMapStreams{false};
 
   /// Columns that should be encoded as dictionary arrays
-  /// NOTE: For each column, ALL the arrays inside this column will be encoded
-  /// using dictionary arrays. In the future we'll have finer control on
-  /// individual arrays within a column.
+  /// NOTE: For each column, ALL the arrays of scalars inside this column will
+  /// be encoded using dictionary arrays. Arrays of complex types, such as the
+  /// outer array of ARRAY(ARRAY(BIGINT)), stay plain arrays. In the future
+  /// we'll have finer control on individual arrays within a column.
   folly::F14FastSet<std::string> dictionaryArrayColumns{};
 
   /// Columns that should be encoded as dictionary map
@@ -270,6 +273,21 @@ struct WriterOptions {
   /// cannot read the files it writes. Do not enable for production tables
   /// without consulting the Nimble team (oncall: dwios).
   folly::F14FastSet<std::string> slidingWindowArrayColumns{};
+
+  /// Top-level MAP columns written as Hybrid FlatMaps, each grouping its keys
+  /// as its HybridFlatMap says. Each grouping lists its groups in ascending
+  /// group ID order, ending with Default, which may be the only group and then
+  /// holds every key. A stripe stores one key-major batch of each such column,
+  /// so a stripe must hold the rows of one write. Without a
+  /// bufferPolicyFactory, call flush() after each write(). With one, each
+  /// BufferRange it emits must hold one input. StripeRawSizeBufferPolicy can
+  /// put several inputs in one range.
+  /// Top-level null rows are rejected unless ignoreTopLevelNulls is set. A
+  /// column listed here cannot also be in flatMapColumns or be targeted by a
+  /// shared dictionary. dictionaryArrayColumns, slidingWindowArrayColumns and
+  /// deduplicatedMapColumns apply to the arrays and maps in its values.
+  /// Experimental: Hybrid FlatMap files are not production-ready yet.
+  folly::F14FastMap<std::string, HybridFlatMap> hybridFlatMapColumns{};
 
   /// The metric logger would come populated with access descriptor information,
   /// application generated query id or specific sampling configs.
@@ -329,6 +347,12 @@ struct WriterOptions {
   /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
   /// without consulting the Nimble team (oncall: dwios).
   bool sortDictionaryAlphabet{false};
+
+  /// When true, MainlyConstant size estimates price their children with the
+  /// nested candidates. See Encoding::Options::mainlyConstantNestedEstimate.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  bool mainlyConstantNestedEstimate{false};
 
   /// Stores eligible FixedBitWidth chunks as typed lanes (see
   /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the

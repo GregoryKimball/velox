@@ -17,7 +17,10 @@
 
 #include "folly/ssl/OpenSSLHash.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include "velox/expression/StringWriter.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/Macros.h"
@@ -38,14 +41,14 @@ struct PadFunctionBase {
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size,
       const arg_type<Varchar>& padString) {
-    stringImpl::pad<lpad, false /*isAscii*/>(result, string, size, padString);
+    padOrTruncate<false /*isAscii*/>(result, string, size, padString);
   }
 
   FOLLY_ALWAYS_INLINE void call(
       out_type<Varchar>& result,
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size) {
-    stringImpl::pad<lpad, false /*isAscii*/>(result, string, size, {" "});
+    padOrTruncate<false /*isAscii*/>(result, string, size, {" "});
   }
 
   FOLLY_ALWAYS_INLINE void callAscii(
@@ -53,14 +56,104 @@ struct PadFunctionBase {
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size,
       const arg_type<Varchar>& padString) {
-    stringImpl::pad<lpad, true /*isAscii*/>(result, string, size, padString);
+    padOrTruncate<true /*isAscii*/>(result, string, size, padString);
   }
 
   FOLLY_ALWAYS_INLINE void callAscii(
       out_type<Varchar>& result,
       const arg_type<Varchar>& string,
       const arg_type<int64_t>& size) {
-    stringImpl::pad<lpad, true /*isAscii*/>(result, string, size, {" "});
+    padOrTruncate<true /*isAscii*/>(result, string, size, {" "});
+  }
+
+ private:
+  static constexpr int64_t kMaxPaddedSize = 1024 * 1024;
+
+  // Pads or truncates `string` to `size` characters, the way Spark's
+  // UTF8String.lpad and rpad do. A negative size gives an empty string, and an
+  // empty pad string only truncates. Characters are counted as in Spark, so an
+  // invalid byte is one character.
+  template <bool isAscii>
+  FOLLY_ALWAYS_INLINE void padOrTruncate(
+      out_type<Varchar>& result,
+      const arg_type<Varchar>& string,
+      const arg_type<int64_t>& size,
+      const arg_type<Varchar>& padString) {
+    if (size < 0) {
+      return;
+    }
+    const int64_t stringChars = numChars<isAscii>(string);
+    if (size <= stringChars || padString.empty()) {
+      result.append(prefix<isAscii>(string, size));
+      return;
+    }
+    VELOX_USER_CHECK_LE(size, kMaxPaddedSize, "pad size is too large");
+
+    const int64_t padChars = numChars<isAscii>(padString);
+    const int64_t paddingChars = size - stringChars;
+    const int64_t fullCopies = paddingChars / padChars;
+    const std::string_view partialPad =
+        prefix<isAscii>(padString, paddingChars - fullCopies * padChars);
+    result.reserve(
+        string.size() + fullCopies * padString.size() + partialPad.size());
+    if constexpr (!lpad) {
+      result.append(string);
+    }
+    for (int64_t i = 0; i < fullCopies; ++i) {
+      result.append(padString);
+    }
+    result.append(partialPad);
+    if constexpr (lpad) {
+      result.append(string);
+    }
+  }
+
+  // The byte length of a character that starts with `firstByte`, as in Spark's
+  // UTF8String.numBytesForFirstByte: a valid lead byte gives the length of its
+  // sequence, and any other byte is a character of one byte.
+  static FOLLY_ALWAYS_INLINE int32_t charByteLength(uint8_t firstByte) {
+    if (firstByte >= 0xC2 && firstByte <= 0xDF) {
+      return 2;
+    }
+    if (firstByte >= 0xE0 && firstByte <= 0xEF) {
+      return 3;
+    }
+    if (firstByte >= 0xF0 && firstByte <= 0xF4) {
+      return 4;
+    }
+    return 1;
+  }
+
+  template <bool isAscii>
+  static FOLLY_ALWAYS_INLINE int64_t numChars(const StringView& input) {
+    if constexpr (isAscii) {
+      return input.size();
+    } else {
+      int64_t count = 0;
+      for (size_t i = 0; i < input.size();
+           i += charByteLength(static_cast<uint8_t>(input.data()[i]))) {
+        ++count;
+      }
+      return count;
+    }
+  }
+
+  // The first `count` characters of `input`, or all of it if it is shorter. A
+  // character cut off by the end of `input` keeps only the bytes it has.
+  template <bool isAscii>
+  static FOLLY_ALWAYS_INLINE std::string_view prefix(
+      const StringView& input,
+      int64_t count) {
+    size_t bytes = 0;
+    if constexpr (isAscii) {
+      bytes = std::min<size_t>(count, input.size());
+    } else {
+      for (int64_t i = 0; i < count && bytes < input.size(); ++i) {
+        bytes += charByteLength(static_cast<uint8_t>(input.data()[bytes]));
+      }
+      bytes = std::min(bytes, static_cast<size_t>(input.size()));
+    }
+    return std::string_view(input.data(), bytes);
   }
 };
 
@@ -415,7 +508,7 @@ struct SubstringIndexFunction {
       const arg_type<Varchar>& str,
       const arg_type<Varchar>& delim,
       const int32_t& count) {
-    if (count == 0) {
+    if (count == 0 || delim.empty()) {
       result.setEmpty();
       return;
     }
@@ -1036,11 +1129,8 @@ struct TranslateFunction {
       if (it == asciiDictionary_->end()) {
         std::memcpy(result.data() + i, &inputChar, 1);
         ++i;
-      } else {
-        if (it->second != '\0') {
-          std::memcpy(result.data() + i, &(it->second), 1);
-          ++i;
-        }
+      } else if (it->second.has_value()) {
+        result.data()[i++] = it->second.value();
       }
     }
     result.resize(i);
@@ -1080,10 +1170,10 @@ struct TranslateFunction {
     return dictionary;
   }
 
-  folly::F14FastMap<char, char> buildAsciiDictionary(
+  folly::F14FastMap<char, std::optional<char>> buildAsciiDictionary(
       const arg_type<Varchar>& match,
       const arg_type<Varchar>& replace) {
-    folly::F14FastMap<char, char> dictionary;
+    folly::F14FastMap<char, std::optional<char>> dictionary;
     int i = 0;
     for (; i < std::min(match.size(), replace.size()); i++) {
       char matchChar = *(match.data() + i);
@@ -1093,13 +1183,13 @@ struct TranslateFunction {
     }
     for (; i < match.size(); i++) {
       char matchChar = *(match.data() + i);
-      dictionary.emplace(matchChar, '\0');
+      dictionary.emplace(matchChar, std::nullopt);
     }
     return dictionary;
   }
 
   std::optional<folly::F14FastMap<std::string, std::string>> unicodeDictionary_;
-  std::optional<folly::F14FastMap<char, char>> asciiDictionary_;
+  std::optional<folly::F14FastMap<char, std::optional<char>>> asciiDictionary_;
 
   bool isConstantDictionary_ = false;
 };
@@ -1122,8 +1212,8 @@ struct ConvFunction {
     }
     // Consistent with spark, only supports fromBase belonging to [2, 36]
     // and toBase belonging to [2, 36] or [-36, -2].
-    if (fromBase < kMinBase || fromBase > kMaxBase ||
-        std::abs(toBase) < kMinBase || std::abs(toBase) > kMaxBase) {
+    if (fromBase < kMinBase || fromBase > kMaxBase || toBase < -kMaxBase ||
+        toBase > kMaxBase || (toBase > -kMinBase && toBase < kMinBase)) {
       return false;
     }
     return true;
@@ -1179,7 +1269,11 @@ struct ConvFunction {
       uint64_t unsignedInput,
       bool isNegativeInput) {
     if (isNegativeInput) {
-      return (uint64_t)(-std::abs((int64_t)unsignedInput));
+      if (unsignedInput >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return kMaxUnsignedInt64_;
+      }
+      return uint64_t{0} - unsignedInput;
     }
     return unsignedInput;
   }

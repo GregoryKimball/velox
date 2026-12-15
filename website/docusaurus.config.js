@@ -64,7 +64,7 @@ const config = {
         },
         items: [
           {
-            href: 'https://facebookincubator.github.io/velox/',
+            href: 'https://velox-lib.io/docs/',
             label: 'Docs',
             position: 'left',
           },
@@ -79,12 +79,12 @@ const config = {
             position: 'left',
           },
           {
-            href: 'https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md',
+            href: 'https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md',
             label: 'Contributing',
             position: 'right',
           },
           {
-            href: 'https://github.com/facebookincubator/velox',
+            href: 'https://github.com/velox-foundation/velox',
             label: 'GitHub',
             position: 'right',
           },
@@ -98,19 +98,19 @@ const config = {
             items: [
               {
                 label: 'Velox in 10 Minutes',
-                href: 'https://facebookincubator.github.io/velox/velox-in-10-min.html',
+                href: 'https://velox-lib.io/docs/velox-in-10-min.html',
               },
               {
                 label: 'Developer Guides',
-                href: 'https://facebookincubator.github.io/velox/develop.html',
+                href: 'https://velox-lib.io/docs/develop.html',
               },
               {
                 label: 'Presto Functions',
-                href: 'https://facebookincubator.github.io/velox/functions.html',
+                href: 'https://velox-lib.io/docs/functions.html',
               },
               {
                 label: 'Monthly Updates',
-                href: 'https://facebookincubator.github.io/velox/monthly-updates.html',
+                href: 'https://velox-lib.io/docs/monthly-updates.html',
               },
             ],
           },
@@ -123,7 +123,7 @@ const config = {
               },
               {
                 label: 'Contributing',
-                href: 'https://github.com/facebookincubator/velox/blob/main/CONTRIBUTING.md',
+                href: 'https://github.com/velox-foundation/velox/blob/main/CONTRIBUTING.md',
               },
             ],
           },
@@ -136,12 +136,12 @@ const config = {
               },
               {
                 label: 'GitHub',
-                href: 'https://github.com/facebookincubator/velox',
+                href: 'https://github.com/velox-foundation/velox',
               },
             ],
           },
         ],
-        copyright: `Copyright © ${new Date().getFullYear()} Meta Platforms, Inc.`,
+        copyright: `Copyright © ${new Date().getFullYear()} Velox a Series of LF Projects, LLC. For web site terms of use, trademark policy and other project policies please see <a href="https://lfprojects.org">https://lfprojects.org</a>.`,
       },
       prism: {
         theme: lightCodeTheme,

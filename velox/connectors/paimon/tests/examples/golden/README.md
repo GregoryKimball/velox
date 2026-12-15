@@ -9,10 +9,14 @@ them. Each case directory holds:
   with paths relative to the case directory.
 - `expected.json`: the rows Paimon Java read from those splits, one JSON array
   per row. Decimals are strings, binary values are base64, and maps are arrays
-  of [key, value] pairs.
+  of [key, value] pairs in the order Paimon Java returned them, which the test
+  checks.
 - `data/` and `index/`: the data files and deletion-vector index files the
   splits reference.
 
 `PaimonGoldenTableTest` reads the splits with Velox and compares the rows with
 `expected.json`. File names and creation times change whenever the tables are
 regenerated.
+
+Generate these fixtures with `Zstd` compression. `MetaInternal` requires an
+internal decompressor and cannot be read by the OSS test.

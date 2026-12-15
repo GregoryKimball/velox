@@ -124,12 +124,6 @@ class HashProbe : public Operator {
   bool isRunning() const;
   bool isWaitingForPeers() const;
 
-  // Returns true if all probe groups finished execution. If false, the join
-  // bridge will prepare reprocessing for the next execution group from the
-  // probe side. This is not a reliable signal, but rather a best effort signal.
-  // Applies only for mixed grouped execution mode.
-  bool allProbeGroupFinished() const;
-
   void pushdownDynamicFilters();
 
   // Uses build-side Bloom filters to remove rows from activeRows_ when a
@@ -328,6 +322,10 @@ class HashProbe : public Operator {
 
   /// Decode join key inputs and populate 'nonNullInputRows_'.
   void decodeAndDetectNonNullKeys();
+
+  // Returns whether null probe keys should be filtered when the in-memory
+  // table is empty.
+  bool filterNullKeysOnEmptyTable() const;
 
   // Invoked when there is no more input from either upstream task or spill
   // input. If there is remaining spilled data, then the last finished probe

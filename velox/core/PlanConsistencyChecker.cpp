@@ -177,6 +177,11 @@ class Checker : public PlanNodeVisitor {
     visitSources(&node, ctx);
   }
 
+  void visit(const ObserveNode& node, PlanNodeVisitorContext& ctx)
+      const override {
+    visitSources(&node, ctx);
+  }
+
   void visit(const MergeExchangeNode& node, PlanNodeVisitorContext& ctx)
       const override {
     visitSources(&node, ctx);
@@ -245,6 +250,9 @@ class Checker : public PlanNodeVisitor {
         checkInputs(expr, rowType);
       }
     }
+
+    verifyOutputNames(node);
+
     visitSources(&node, ctx);
   }
 
