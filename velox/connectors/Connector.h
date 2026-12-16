@@ -353,6 +353,9 @@ class DataSink {
   }
 };
 
+/// Whether the scan must enforce a dynamic predicate on every output row.
+enum class DynamicFilterMode { kFilterRows, kPruneRowGroups };
+
 class DataSource {
  public:
   static constexpr int64_t kUnknownRowSize = -1;
@@ -384,6 +387,15 @@ class DataSource {
   virtual void addDynamicFilter(
       column_index_t outputChannel,
       const std::shared_ptr<common::Filter>& filter) = 0;
+
+  /// A connector may use kPruneRowGroups as a pruning hint. Applying the
+  /// predicate to rows is also safe: the producing join still checks its keys.
+  virtual void addDynamicFilter(
+      column_index_t outputChannel,
+      const common::FilterPtr& filter,
+      DynamicFilterMode /*mode*/) {
+    addDynamicFilter(outputChannel, filter);
+  }
 
   /// Returns the number of input bytes processed so far.
   virtual uint64_t getCompletedBytes() = 0;

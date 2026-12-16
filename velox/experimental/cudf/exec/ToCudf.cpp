@@ -544,6 +544,19 @@ void CudfConfig::initialize(
   if (config.find(kCudfEnabled) != config.end()) {
     enabled = folly::to<bool>(config[kCudfEnabled]);
   }
+  if (auto it = config.find(kCudfDynamicFilterEnabled); it != config.end()) {
+    dynamicFilterEnabled = folly::to<bool>(it->second);
+  }
+  if (auto it = config.find(kCudfDynamicFilterMaxDistinctKeys);
+      it != config.end()) {
+    const auto limit = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        limit.hasValue() && limit.value() >= 0,
+        "{} must be a non-negative integer: {}",
+        kCudfDynamicFilterMaxDistinctKeys,
+        it->second);
+    dynamicFilterMaxDistinctKeys = limit.value();
+  }
   if (config.find(kCudfDebugEnabled) != config.end()) {
     debugEnabled = folly::to<bool>(config[kCudfDebugEnabled]);
   }

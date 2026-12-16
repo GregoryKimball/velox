@@ -27,8 +27,10 @@
 #include "velox/connectors/hive/FileHandle.h"
 #include "velox/connectors/hive/TableHandle.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/type/Filter.h"
 #include "velox/type/Type.h"
 
+#include <cudf/ast/expressions.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
 #include <cudf/io/parquet.hpp>
@@ -38,6 +40,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -68,6 +71,8 @@ cudf::type_id constantTimestampType(
 
 class CudfSplitReader : public NvtxHelper {
  public:
+  /// Snapshots dynamicFilters for reader pruning. Later filters remain in the
+  /// data source for post-read filtering.
   CudfSplitReader(
       std::shared_ptr<CudfHiveConnectorSplit> split,
       std::shared_ptr<const ::facebook::velox::connector::hive::HiveTableHandle>
@@ -80,7 +85,8 @@ class CudfSplitReader : public NvtxHelper {
       const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
-      const cudf::ast::expression* subfieldFilterAst);
+      const cudf::ast::expression* subfieldFilterAst,
+      const common::SubfieldFilters* dynamicFilters = nullptr);
 
   virtual ~CudfSplitReader();
 
@@ -134,6 +140,17 @@ class CudfSplitReader : public NvtxHelper {
   /// Get the stream.
   cuda::stream_ref stream() const {
     return stream_;
+  }
+
+  /// Whether footer statistics prove all retained rows satisfy the dynamic
+  /// snapshot.
+  bool dynamicFiltersSatisfied() const {
+    return dynamicFiltersSatisfied_;
+  }
+
+  /// Returns the number of predicates captured for this reader's pruning.
+  size_t numDynamicFilters() const {
+    return readerDynamicFilters_.size();
   }
 
   /// Releases the reader, data source, parquet metadata and any pending
@@ -269,6 +286,10 @@ class CudfSplitReader : public NvtxHelper {
   // Setup the cuDF reader options
   void setupReaderOptions();
 
+  // Use the parsed integer statistics to prune groups and prove redundant
+  // ranges.
+  void filterDynamicRowGroups();
+
   // Setup Parquet column and offset indexes for the cudf split reader.
   void setupPageIndexes();
 
@@ -285,6 +306,16 @@ class CudfSplitReader : public NvtxHelper {
 
   std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
   memory::MemoryPool* pool_;
+  // The immutable integer bounds supplied when this reader was created.
+  std::vector<std::tuple<
+      std::string,
+      cudf::data_type,
+      std::shared_ptr<const common::Filter>>>
+      readerDynamicFilters_;
+  // One entry per row group; empty if dynamic statistics cannot be used.
+  std::vector<bool> dynamicRowGroups_;
+  // Every row in a retained group satisfies the captured dynamic bounds.
+  bool dynamicFiltersSatisfied_{false};
 
   // cuDF split reader stuff.
   std::shared_ptr<cudf::io::datasource> dataSource_;

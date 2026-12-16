@@ -27,6 +27,19 @@ namespace facebook::velox::exec {
 
 namespace {
 
+void applyDynamicFilters(
+    const PushdownFilters& filters,
+    connector::DataSource& source) {
+  for (const auto& [channel, mode] : filters.dynamicFilterModes) {
+    const auto& filter = filters.filters.at(channel);
+    if (mode == connector::DynamicFilterMode::kFilterRows) {
+      source.addDynamicFilter(channel, filter);
+    } else {
+      source.addDynamicFilter(channel, filter, mode);
+    }
+  }
+}
+
 std::unique_ptr<connector::DataSource> createDataSource(
     folly::Synchronized<PushdownFilters>& pushdownFilters,
     connector::Connector& connector,
@@ -44,9 +57,7 @@ std::unique_ptr<connector::DataSource> createDataSource(
   {
     auto lk = pushdownFilters.rlock();
     if (lk->staticFiltersInitialized) {
-      for (auto outIndex : lk->dynamicFilteredColumns) {
-        dataSource->addDynamicFilter(outIndex, lk->filters.at(outIndex));
-      }
+      applyDynamicFilters(*lk, *dataSource);
       return dataSource;
     }
   }
@@ -62,9 +73,7 @@ std::unique_ptr<connector::DataSource> createDataSource(
     }
     lk->staticFiltersInitialized = true;
   }
-  for (auto outIndex : lk->dynamicFilteredColumns) {
-    dataSource->addDynamicFilter(outIndex, lk->filters.at(outIndex));
-  }
+  applyDynamicFilters(*lk, *dataSource);
   return dataSource;
 }
 
@@ -529,9 +538,7 @@ void TableScan::addDynamicFilterLocked(
     const core::PlanNodeId& producer,
     const PushdownFilters& filters) {
   if (dataSource_) {
-    for (auto channel : filters.dynamicFilteredColumns) {
-      dataSource_->addDynamicFilter(channel, filters.filters.at(channel));
-    }
+    applyDynamicFilters(filters, *dataSource_);
   }
   stats_.wlock()->dynamicFilterStats.producerNodeIds.emplace(producer);
 }

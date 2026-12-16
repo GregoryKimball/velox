@@ -20,6 +20,7 @@
 #include "velox/exec/JoinBridge.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
+#include "velox/type/Filter.h"
 
 #include <cudf/join/hash_join.hpp>
 #include <cudf/table/table.hpp>
@@ -43,11 +44,26 @@ struct CudfJoinBuildResult {
   std::shared_ptr<CudaEvent> buildReadyEvent;
 };
 
-/// All build-side tables, batched when the build data exceeds cudf::size_type
-/// limits, paired with the hash join objects constructed from them.
+/// Filters shared by all probe drivers of a cuDF hash join.
+struct CudfHashJoinFilters {
+  /// Indexed by join key position. A null entry has no usable integer bounds.
+  /// Empty when the build did not produce any filters.
+  std::vector<common::FilterPtr> byKey;
+
+  /// A single exact filter may replace the join after successful pushdown.
+  bool canReplaceJoin{false};
+};
+
+/// The tables, hash joins and filters published by the build.
 struct CudfHashJoinBuildData {
+  /// Build input batched to fit the cuDF row limit.
   std::vector<std::shared_ptr<cudf::table>> tables;
+
+  /// Hash join objects in the same order as the build tables.
   std::vector<std::shared_ptr<cudf::hash_join>> hashJoins;
+
+  /// Predicates derived from all build batches.
+  CudfHashJoinFilters dynamicFilters;
 };
 
 /// The single concatenated build-side table.

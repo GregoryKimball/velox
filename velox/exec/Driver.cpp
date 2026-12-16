@@ -1210,7 +1210,8 @@ std::unordered_set<column_index_t> Driver::canPushdownFilters(
 int Driver::pushdownFilters(
     Operator* filterSource,
     const std::vector<column_index_t>& channels,
-    const std::function<common::FilterPtr(column_index_t)>& makeFilter) {
+    const std::function<common::FilterPtr(column_index_t)>& makeFilter,
+    connector::DynamicFilterMode mode) {
   const int filterSourceIndex = operatorIndex(filterSource);
   int numFiltersProduced = 0;
   std::vector<int> numFiltersAccepted(filterSourceIndex);
@@ -1241,7 +1242,7 @@ int Driver::pushdownFilters(
       // Another driver of the node produced the filter.
       auto lkTarget = pushdownFilters_->at(j).rlock();
       VELOX_CHECK_NOT_NULL(lkTarget->filters.at(channel));
-      VELOX_CHECK(lkTarget->dynamicFilteredColumns.contains(channel));
+      VELOX_CHECK(lkTarget->dynamicFilterModes.contains(channel));
     } else {
       auto filter = makeFilter(i);
       if (filter == nullptr) {
@@ -1249,7 +1250,11 @@ int Driver::pushdownFilters(
       }
       auto lkTarget = pushdownFilters_->at(j).wlock();
       common::Filter::merge(filter, lkTarget->filters[channel]);
-      lkTarget->dynamicFilteredColumns.insert(channel);
+      auto [it, inserted] =
+          lkTarget->dynamicFilterModes.try_emplace(channel, mode);
+      if (!inserted && mode == connector::DynamicFilterMode::kFilterRows) {
+        it->second = mode;
+      }
       lkSource->producedFilters.insert(i);
     }
     ++numFiltersProduced;

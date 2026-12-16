@@ -20,6 +20,8 @@
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 
+#include <folly/ScopeGuard.h>
+
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
 using namespace facebook::velox::exec::test;
@@ -380,4 +382,39 @@ TEST_F(OperatorReplacementTest, basic) {
   auto rightBatch = {makeSimpleRowVector(10)};
   testOperatorReplacement(
       1, leftBatch, rightBatch, "SELECT c0 FROM t LIMIT 10");
+}
+
+TEST_F(OperatorTestBase, filterSlotsFollowAdaptedPipeline) {
+  // Remove the redundant limit before any other registered adapter runs.
+  auto& adapters = DriverFactory::adapters;
+  adapters.insert(
+      adapters.begin(),
+      DriverAdapter{
+          "removeLimit", {}, [](const DriverFactory& factory, Driver& driver) {
+            auto ops = driver.operators();
+            VELOX_CHECK_EQ(ops.size(), 2);
+            VELOX_CHECK_EQ(ops.back()->operatorType(), "Limit");
+            factory.replaceOperators(driver, 1, 2, {});
+            return true;
+          }});
+  SCOPE_EXIT {
+    adapters.erase(adapters.begin());
+  };
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2})});
+  auto plan = PlanBuilder().values({input}).limit(0, 2, false).planFragment();
+  auto task = Task::create(
+      "adaptedSlots",
+      std::move(plan),
+      0,
+      core::QueryCtx::create(driverExecutor_.get()),
+      Task::ExecutionMode::kSerial);
+  ASSERT_NE(task->next(), nullptr);
+  bool visited = false;
+  task->testingVisitDrivers([&](Driver* driver) {
+    visited = true;
+    ASSERT_EQ(driver->operators().size(), 1);
+    EXPECT_EQ(driver->pushdownFilters()->size(), driver->operators().size());
+  });
+  EXPECT_TRUE(visited);
+  EXPECT_EQ(task->next(), nullptr);
 }

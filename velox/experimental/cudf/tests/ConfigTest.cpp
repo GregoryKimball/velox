@@ -32,6 +32,8 @@ TEST(ConfigTest, batchConcatThresholdDefaults) {
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},
+      {CudfConfig::kCudfDynamicFilterEnabled, "false"},
+      {CudfConfig::kCudfDynamicFilterMaxDistinctKeys, "0"},
       {CudfConfig::kCudfDebugEnabled, "true"},
       {CudfConfig::kCudfMemoryResource, "arena"},
       {CudfConfig::kCudfMemoryPercent, "25"},
@@ -43,10 +45,14 @@ TEST(ConfigTest, cudfConfig) {
       {CudfConfig::kCudfBatchSizeMinBytes, "2147483648"}};
 
   CudfConfig config;
+  EXPECT_TRUE(config.dynamicFilterEnabled);
+  EXPECT_EQ(config.dynamicFilterMaxDistinctKeys, 10'000);
   ASSERT_FALSE(config.streamingGroupbyEnabled);
   ASSERT_EQ(config.streamingGroupbyCapacityMultiplier, 2.0);
   config.initialize(std::move(options));
   ASSERT_EQ(config.enabled, false);
+  EXPECT_FALSE(config.dynamicFilterEnabled);
+  EXPECT_EQ(config.dynamicFilterMaxDistinctKeys, 0);
   ASSERT_EQ(config.debugEnabled, true);
   ASSERT_EQ(config.memoryResource, "arena");
   ASSERT_EQ(config.memoryPercent, 25);
@@ -56,6 +62,16 @@ TEST(ConfigTest, cudfConfig) {
   ASSERT_EQ(config.allowCpuFallback, false);
   ASSERT_EQ(config.batchSizeMinThreshold, 123'456);
   ASSERT_EQ(config.batchSizeMinBytes.value(), 2'147'483'648);
+}
+
+TEST(ConfigTest, rejectsInvalidDynamicFilterLimit) {
+  CudfConfig config;
+  for (const auto* invalid : {"-1", "2147483648", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize(
+            {{CudfConfig::kCudfDynamicFilterMaxDistinctKeys, invalid}}),
+        "cudf.dynamic_filter_max_distinct_keys must be a non-negative integer");
+  }
 }
 
 TEST(ConfigTest, rejectsNonPositiveBatchConcatTargets) {

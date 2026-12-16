@@ -1711,6 +1711,18 @@ Note: These configurations are experimental and subject to change.
          an unsupported type or filter, still runs.
        * Query config true, catalog false: the query runs on the GPU but reads
          that catalog's tables on the CPU.
+   * - cudf.dynamic_filter_enabled
+     - bool
+     - true
+     - Allow cuDF hash joins to generate and push dynamic filters when
+       ``hash_probe_dynamic_filter_pushdown_enabled`` is also true. Each query
+       can override the process default.
+   * - cudf.dynamic_filter_max_distinct_keys
+     - integer
+     - 10000
+     - Maximum number of distinct non-null build keys in an exact filter.
+       Larger sets fall back to pruning-only min/max bounds. Set to zero to
+       use bounds only. Each query can override the process default.
    * - cudf.memory_resource
      - string
      - async

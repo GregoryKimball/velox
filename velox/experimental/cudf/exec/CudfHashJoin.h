@@ -65,6 +65,12 @@ class CudfHashJoinBuild : public CudfJoinBuild {
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
+  // Builds an exact replacement predicate or pruning bounds for the join keys.
+  CudfHashJoinFilters makeIntegerDynamicFilters(
+      const std::vector<std::unique_ptr<cudf::table>>& tables,
+      const std::vector<cudf::size_type>& buildKeyIndices,
+      cuda::stream_ref stream);
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
 };
 
@@ -122,6 +128,9 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  // Publishes build-side filters through the existing Driver protocol.
+  void pushdownDynamicFilters();
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
   /** @brief Hash tables and join objects received from build operator */
   std::optional<CudfHashJoinBuildData> hashObject_;
@@ -155,6 +164,11 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   std::vector<cudf::size_type> leftKeyIndices_;
   /** @brief Column indices for join keys in right (build) table */
   std::vector<cudf::size_type> rightKeyIndices_;
+  // Preserves the join key order expected by Driver::pushdownFilters().
+  std::vector<column_index_t> probeKeyChannels_;
+
+  // The exact pushed filter can replace an inner or left semi filter join.
+  bool canReplaceWithDynamicFilter_{false};
   CudfJoinOutputLayout outputLayout_;
   bool finished_{false};
 

@@ -21,13 +21,14 @@ add_library(
   CudfHiveDataSink.cpp
   CudfHiveDataSource.cpp
   CudfHiveTableHandle.cpp
+  CudfIntegerMembership.cu
   CudfSplitReader.cpp
   CudfSplitReaderByteFetch.cpp
 )
 
 target_link_libraries(
   velox_cudf_hive_connector
-  PRIVATE velox_common_io velox_dwio_common velox_hive_connector
+  PRIVATE velox_common_io velox_dwio_common velox_hive_connector cuco::cuco
   PUBLIC cudf::cudf nvtx3::nvtx3-cpp velox_cudf_expression
 )
 
@@ -36,3 +37,9 @@ if(VELOX_ENABLE_ABFS)
 endif()
 
 add_subdirectory(iceberg)
+
+# cuCollections requires extended device lambdas in its public headers.
+target_compile_options(
+  velox_cudf_hive_connector
+  PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>
+)
