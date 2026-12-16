@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
+#include "velox/experimental/cudf/exec/ToCudf.h"
 
 #include "velox/connectors/hive/HiveDataSource.h"
 
@@ -31,6 +32,10 @@ CudfHiveConnector::CudfHiveConnector(
     : ::facebook::velox::connector::hive::HiveConnector(id, config, executor),
       cudfHiveConfig_(std::make_shared<CudfHiveConfig>(config)) {
   VLOG(1) << "cuDF Hive connector created";
+}
+
+bool CudfHiveConnector::canAddDynamicFilter() const {
+  return cudfIsRegistered();
 }
 
 std::unique_ptr<DataSource> CudfHiveConnector::createDataSource(

@@ -29,7 +29,9 @@
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/HiveDataSource.h"
 #include "velox/connectors/hive/TableHandle.h"
+#include "velox/functions/lib/string/StringCore.h"
 #include "velox/functions/lib/string/StringImpl.h"
+#include "velox/type/Filter.h"
 #ifdef VELOX_ENABLE_ABFS
 #include "velox/connectors/hive/storage_adapters/abfs/AbfsUtil.h"
 #endif
@@ -49,6 +51,8 @@
 
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
+
+#include <folly/lang/Bits.h>
 
 #include <algorithm>
 #include <limits>
@@ -175,6 +179,59 @@ std::unique_ptr<cudf::column> castTimestampColumns(
   return column;
 }
 
+// Footer bounds are usable only for an unambiguous, compatible scalar field.
+const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    const std::string& name,
+    cudf::data_type type,
+    bool caseInsensitive) {
+  if (!cudf::is_integral(type) || !cudf::is_signed(type)) {
+    return nullptr;
+  }
+  const auto isAscii = [](const std::string& columnName) {
+    return functions::stringCore::isAscii(columnName.data(), columnName.size());
+  };
+  if (caseInsensitive && !isAscii(name)) {
+    return nullptr;
+  }
+  const auto foldedName = caseInsensitive
+      ? functions::stringImpl::utf8StrToLowerCopy(name)
+      : std::string{};
+  const cudf::io::parquet::SchemaElement* field = nullptr;
+  for (auto index : schema.front().children_idx) {
+    const auto& child = schema[index];
+    // A non-ASCII sibling can make the case-insensitive mapping ambiguous.
+    if (caseInsensitive && !isAscii(child.name)) {
+      return nullptr;
+    }
+    const bool matchesName = caseInsensitive
+        ? functions::stringImpl::utf8StrToLowerCopy(child.name) == foldedName
+        : child.name == name;
+    if (matchesName) {
+      if (field != nullptr) {
+        return nullptr;
+      }
+      field = &child;
+    }
+  }
+  if (field == nullptr || field->max_repetition_level != 0 ||
+      !field->children_idx.empty()) {
+    return nullptr;
+  }
+  const auto width = cudf::size_of(type) * 8;
+  if (field->logical_type.has_value()) {
+    const auto& logicalType = *field->logical_type;
+    const bool matches =
+        logicalType.type == cudf::io::parquet::LogicalType::INTEGER &&
+        logicalType.is_signed() && logicalType.bit_width() == width;
+    return matches ? field : nullptr;
+  }
+  using ParquetType = cudf::io::parquet::Type;
+  const bool matches = (field->type == ParquetType::INT32 && width == 32) ||
+      (field->type == ParquetType::INT64 && width == 64);
+  return matches ? field : nullptr;
+}
+
 } // namespace
 
 std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
@@ -213,7 +270,8 @@ CudfSplitReader::CudfSplitReader(
     const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
     const std::shared_ptr<IoStats>& ioStats,
-    const cudf::ast::expression* subfieldFilterAst)
+    const cudf::ast::expression* subfieldFilterAst,
+    const common::SubfieldFilters* dynamicFilters)
     : NvtxHelper(
           nvtx3::rgb{80, 171, 241},
           std::nullopt,
@@ -249,6 +307,19 @@ CudfSplitReader::CudfSplitReader(
     }
   }
   VELOX_DCHECK_EQ(readColumnNames_.size(), readColumnTypes_.size());
+  if (dynamicFilters) {
+    const auto filterRowType = ROW(readColumnNames_, readColumnTypes_);
+    for (const auto& [field, filter] : *dynamicFilters) {
+      auto name = field.baseName();
+      const auto index = filterRowType->getChildIdxIfExists(name);
+      if (!index) {
+        continue;
+      }
+      if (auto type = tryVeloxToCudfDataType(filterRowType->childAt(*index))) {
+        readerDynamicFilters_.emplace_back(std::move(name), *type, filter);
+      }
+    }
+  }
   baseReaderOpts_.setDataIoStats(ioStatistics_);
   baseReaderOpts_.setMetadataIoStats(ioStatistics_);
 
@@ -385,6 +456,7 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   if (emptySplit_) {
     return;
   }
+  filterDynamicRowGroups();
   prepareSplitInternal(runtimeStats);
 
   // Update runtime stats.
@@ -563,6 +635,8 @@ void CudfSplitReader::resetSplit() {
   dataSource_.reset();
   fileMetaDatas_.clear();
   pushdownFilterExpr_ = subfieldFilterAst_;
+  dynamicRowGroups_.clear();
+  dynamicFiltersSatisfied_ = false;
   hasSplitSpecificPushdownFilter_ = false;
   emptySplit_ = false;
   fileColumnNames_.clear();
@@ -755,9 +829,6 @@ void CudfSplitReader::setupReaderOptions() {
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
           .timestamp_type(nativeTimestampType_.value_or(sessionTimestampType_))
-          // cuDF currently only folds ASCII letters, unlike the CPU reader's
-          // UTF-8 folding, so non-ASCII names (rare case) that differ in case
-          // do not match.
           .case_sensitive_names(not caseInsensitiveColumnNames_)
           .build();
 
@@ -824,6 +895,92 @@ CudfSplitReader::fileMetaDatas() {
       1,
       "CudfSplitReader failed to read any parquet metadatas");
   return fileMetaDatas_;
+}
+
+void CudfSplitReader::filterDynamicRowGroups() {
+  if (readerDynamicFilters_.empty()) {
+    return;
+  }
+  const auto& metadata = fileMetaDatas_.front();
+  dynamicRowGroups_.assign(metadata.row_groups.size(), true);
+  std::vector<bool> allRowsMatch(metadata.row_groups.size(), true);
+  for (const auto& [name, type, filter] : readerDynamicFilters_) {
+    const auto* column = findIntegerFilterColumn(
+        metadata.schema, name, type, caseInsensitiveColumnNames_);
+    if (column == nullptr) {
+      // An unavailable predicate cannot prove all rows match, but other
+      // predicates can still reject row groups independently.
+      std::fill(allRowsMatch.begin(), allRowsMatch.end(), false);
+      continue;
+    }
+    for (size_t groupIndex = 0; groupIndex < metadata.row_groups.size();
+         ++groupIndex) {
+      if (!dynamicRowGroups_[groupIndex]) {
+        continue;
+      }
+      const auto& group = metadata.row_groups[groupIndex];
+      if (filter->kind() == common::FilterKind::kAlwaysFalse) {
+        dynamicRowGroups_[groupIndex] = false;
+        continue;
+      }
+      const auto chunk = std::find_if(
+          group.columns.begin(),
+          group.columns.end(),
+          [&](const auto& columnChunk) {
+            const auto& path = columnChunk.meta_data.path_in_schema;
+            return path.size() == 1 && path.front() == column->name;
+          });
+      if (chunk == group.columns.end() ||
+          filter->kind() != common::FilterKind::kBigintRange) {
+        allRowsMatch[groupIndex] = false;
+        continue;
+      }
+      const auto& stats = chunk->meta_data.statistics;
+      if (stats.null_count.has_value() && *stats.null_count == group.num_rows) {
+        dynamicRowGroups_[groupIndex] = filter->testNull();
+        continue;
+      }
+      const auto& lower =
+          stats.min_value.has_value() ? stats.min_value : stats.min;
+      const auto& upper =
+          stats.max_value.has_value() ? stats.max_value : stats.max;
+      using ParquetType = cudf::io::parquet::Type;
+      const auto width = chunk->meta_data.type == ParquetType::INT32 ? 4
+          : chunk->meta_data.type == ParquetType::INT64              ? 8
+                                                                     : 0;
+      if (width == 0 || !lower || !upper || lower->size() != width ||
+          upper->size() != width) {
+        allRowsMatch[groupIndex] = false;
+        continue;
+      }
+      const auto decode = [width](const auto& bytes) -> int64_t {
+        return width == 4
+            ? folly::Endian::little(folly::loadUnaligned<int32_t>(bytes.data()))
+            : folly::Endian::little(
+                  folly::loadUnaligned<int64_t>(bytes.data()));
+      };
+      const auto minimum = decode(*lower);
+      const auto maximum = decode(*upper);
+      if (minimum > maximum) {
+        allRowsMatch[groupIndex] = false;
+        continue;
+      }
+      const auto& range = static_cast<const common::BigintRange&>(*filter);
+      const bool hasNulls = stats.null_count.value_or(1) != 0;
+      dynamicRowGroups_[groupIndex] =
+          range.testInt64Range(minimum, maximum, hasNulls);
+      allRowsMatch[groupIndex] = allRowsMatch[groupIndex] &&
+          range.lower() <= minimum && range.upper() >= maximum &&
+          (!hasNulls || range.testNull());
+    }
+  }
+  dynamicFiltersSatisfied_ = true;
+  for (size_t i = 0; i < dynamicRowGroups_.size(); ++i) {
+    if (dynamicRowGroups_[i] && !allRowsMatch[i]) {
+      dynamicFiltersSatisfied_ = false;
+      break;
+    }
+  }
 }
 
 void CudfSplitReader::createCudfReader() {
@@ -897,6 +1054,13 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
         rowGroupIndices, readerOptions_, stream_);
   }
 
+  size_t numDynamicFilterSkippedRowGroups{0};
+  if (!dynamicRowGroups_.empty()) {
+    for (auto& groups : rowGroupIndices) {
+      numDynamicFilterSkippedRowGroups += std::erase_if(
+          groups, [&](auto group) { return !dynamicRowGroups_[group]; });
+    }
+  }
   const auto numRowGroups = std::accumulate(
       rowGroupIndices.begin(),
       rowGroupIndices.end(),
@@ -904,6 +1068,12 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
       [](auto sum, const auto& sourceRowGroups) {
         return sum + sourceRowGroups.size();
       });
+  if (ioStats_) {
+    ioStats_->addCounter(
+        "cudfDynamicFilterSkippedRowGroups",
+        RuntimeCounter(numDynamicFilterSkippedRowGroups));
+    ioStats_->addCounter("cudfSelectedRowGroups", RuntimeCounter(numRowGroups));
+  }
 
   // No row groups to read.
   if (numRowGroups == 0) {

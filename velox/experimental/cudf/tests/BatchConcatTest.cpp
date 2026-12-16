@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfBatchConcat.h"
+#include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -28,6 +29,11 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+
+#include <folly/ScopeGuard.h>
+
+#include <algorithm>
+#include <unordered_set>
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -557,6 +563,132 @@ TEST_F(CudfBatchConcatTest, concatPreservesZeroColumnRowCountForCountStar) {
   ASSERT_NE(concatIt, nodeStats.operatorStats.end());
   EXPECT_EQ(concatIt->second->inputVectors, 1);
   EXPECT_EQ(concatIt->second->outputVectors, 1);
+}
+
+TEST_F(CudfBatchConcatTest, adaptedPipelineFilterRoutes) {
+  // Values cannot accept filters. Let the CPU-to-GPU boundary stand in for a
+  // filterable scan while keeping the adapted project, concat and join intact.
+  struct FilterableInput : CudfFromVelox {
+    using CudfFromVelox::CudfFromVelox;
+    bool canAddDynamicFilter() const override {
+      return true;
+    }
+  };
+  auto& adapters = DriverFactory::adapters;
+  auto it = std::ranges::find(adapters, "cuDF", &DriverAdapter::label);
+  ASSERT_NE(it, adapters.end());
+  auto& adapt = it->adapt;
+  auto original = std::move(adapt);
+  SCOPE_EXIT {
+    adapt = std::move(original);
+  };
+  adapt = [&](const DriverFactory& factory, Driver& driver) {
+    const bool changed = original(factory, driver);
+    for (auto* op : driver.operators()) {
+      if (op->is<CudfFromVelox>()) {
+        const auto id = op->operatorId();
+        std::vector<std::unique_ptr<Operator>> replacement;
+        replacement.push_back(
+            std::make_unique<FilterableInput>(
+                id,
+                factory.planNodes.front()->outputType(),
+                driver.driverCtx(),
+                op->planNodeId() + "-filterable"));
+        factory.replaceOperators(driver, id, id + 1, std::move(replacement));
+        break;
+      }
+    }
+    return changed;
+  };
+
+  CudfConfig::getInstance().concatOptimizationEnabled = true;
+  auto probe = makeRowVector(
+      {"p", "payload"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({2})});
+  auto build = makeNamedRowVector("b", makeFlatVector<int64_t>({2}));
+  for (auto joinType :
+       {core::JoinType::kInner,
+        core::JoinType::kRight,
+        core::JoinType::kFull}) {
+    SCOPED_TRACE(core::JoinTypeName::toName(joinType));
+    PlanBuilder builder(pool_.get());
+    core::PlanNodeId projectId;
+    core::PlanNodeId joinId;
+    auto plan = builder.values({probe})
+                    .project({"payload AS renamed", "p + 1 AS computed"})
+                    .capturePlanNodeId(projectId)
+                    .hashJoin(
+                        {"renamed"},
+                        {"b"},
+                        builder.newPlan().values({build}).planNode(),
+                        "",
+                        {"b", "renamed", "computed"},
+                        joinType)
+                    .capturePlanNodeId(joinId)
+                    .planFragment();
+    // Exercise routing without sending a real filter to the test input.
+    auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
+    queryCtx->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kHashProbeDynamicFilterPushdownEnabled, "false"}});
+    auto task = Task::create(
+        "filterRoutes",
+        std::move(plan),
+        0,
+        queryCtx,
+        Task::ExecutionMode::kSerial);
+    ASSERT_NE(task->next(), nullptr);
+    bool sawProject = false;
+    bool sawProbe = false;
+    bool sawConcat = false;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto operators = driver->operators();
+      EXPECT_EQ(driver->pushdownFilters()->size(), operators.size());
+      for (auto* op : operators) {
+        const auto& mappings = op->identityProjections();
+        if (op->operatorType() == "CudfBatchConcat" &&
+            op->planNodeId() == joinId) {
+          sawConcat = true;
+          ASSERT_EQ(mappings.size(), 2);
+          for (column_index_t channel = 0; channel < mappings.size();
+               ++channel) {
+            EXPECT_EQ(mappings[channel].inputChannel, channel);
+            EXPECT_EQ(mappings[channel].outputChannel, channel);
+          }
+        } else if (
+            op->operatorType() == "CudfFilterProject" &&
+            op->planNodeId() == projectId) {
+          sawProject = true;
+          ASSERT_EQ(mappings.size(), 1);
+          EXPECT_EQ(mappings.front().inputChannel, 1);
+          EXPECT_EQ(mappings.front().outputChannel, 0);
+        } else if (
+            op->operatorType() == "CudfHashJoinProbe" &&
+            op->planNodeId() == joinId) {
+          sawProbe = true;
+          // A downstream filter can cross the join only on the renamed probe
+          // column. The build column and computed expression have no route.
+          const auto routes = driver->canPushdownFilters(
+              operators.at(op->operatorId() + 1), {0, 1, 2});
+          if (joinType == core::JoinType::kInner) {
+            EXPECT_EQ(routes, (std::unordered_set<column_index_t>{1}));
+            ASSERT_EQ(mappings.size(), 2);
+            EXPECT_EQ(mappings[0].inputChannel, 0);
+            EXPECT_EQ(mappings[0].outputChannel, 1);
+            EXPECT_EQ(mappings[1].inputChannel, 1);
+            EXPECT_EQ(mappings[1].outputChannel, 2);
+          } else {
+            EXPECT_TRUE(routes.empty());
+            EXPECT_TRUE(mappings.empty());
+          }
+        }
+      }
+    });
+    EXPECT_TRUE(sawProject);
+    EXPECT_TRUE(sawProbe);
+    EXPECT_TRUE(sawConcat);
+    while (task->next()) {
+    }
+  }
 }
 
 // Verifies that CudfBatchConcat is inserted before the hash join probe and
