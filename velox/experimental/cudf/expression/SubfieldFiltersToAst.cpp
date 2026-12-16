@@ -1014,6 +1014,7 @@ bool canCreateAstFromSubfieldFilter(
   }
   // Lists the kinds createAstFromSubfieldFilterImpl() converts.
   switch (filter.kind()) {
+    case common::FilterKind::kAlwaysFalse:
     case common::FilterKind::kBigintRange:
     case common::FilterKind::kHugeintRange:
     case common::FilterKind::kBigintValuesUsingHashTable:

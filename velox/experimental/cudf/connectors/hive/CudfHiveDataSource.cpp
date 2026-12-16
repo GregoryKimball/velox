@@ -599,9 +599,12 @@ CudfHiveDataSource::CudfHiveDataSource(
       continue;
     }
     columnTypes_.emplace(name, outputType_->childAt(i));
-    readColumnSet_.emplace(name);
-    readColumnNames_.emplace_back(name);
+    if (readColumnSet_.emplace(name).second) {
+      readColumnNames_.emplace_back(name);
+    }
   }
+  hasRepeatedColumns_ = outputSourceNames_.size() >
+      readColumnNames_.size() + partitionKeyNames_.size();
 
   optimizeQueryCtx_ = makeRemainingFilterQueryCtx(*connectorQueryCtx);
   auto filters = splitAndFoldFilters(
@@ -734,7 +737,7 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
     readerFilters.emplace(
         common::Subfield::create(readColumnNames_[channel])->clone(),
         std::make_unique<common::BigintRange>(
-            filter.values.front(), filter.values.back(), filter.nullAllowed));
+            filter.minimum, filter.maximum, filter.nullAllowed));
   }
   return std::make_unique<CudfSplitReader>(
       split_,
@@ -994,6 +997,46 @@ void CudfHiveDataSource::setFromDataSource(std::unique_ptr<DataSource> source) {
   ioStats_ = std::move(preparedSource->ioStats_);
 }
 
+template <typename Filter>
+CudfHiveDataSource::DynamicIntegerFilter::DynamicIntegerFilter(
+    const Filter& filter,
+    const TypePtr& probeType)
+    : minimum(filter.min()),
+      maximum(filter.max()),
+      nullAllowed(filter.testNull()) {
+  const bool narrow = probeType == TINYINT() || probeType == SMALLINT();
+  if (!narrow &&
+      filter.kind() == common::FilterKind::kBigintValuesUsingHashTable) {
+    values = filter.values();
+    if (!std::is_sorted(values.begin(), values.end())) {
+      std::sort(values.begin(), values.end());
+    }
+    return;
+  }
+
+  // Clip to the probe domain before sizing the bitmap. A sparse set of
+  // BIGINT literals may span the full 64-bit range even for an INT16 probe.
+  bitmapMinimum = minimum;
+  auto upper = maximum;
+  if (narrow) {
+    const int64_t low = probeType == TINYINT() ? INT8_MIN : INT16_MIN;
+    const int64_t high = probeType == TINYINT() ? INT8_MAX : INT16_MAX;
+    bitmapMinimum = std::clamp(minimum, low, high);
+    upper = std::clamp(maximum, low, high);
+  }
+  const auto span =
+      static_cast<uint64_t>(upper) - static_cast<uint64_t>(bitmapMinimum);
+  bitmap.resize(span / 32 + 1, 0);
+  for (auto value : filter.values()) {
+    if (value < bitmapMinimum || value > upper) {
+      continue;
+    }
+    const auto index =
+        static_cast<uint64_t>(value) - static_cast<uint64_t>(bitmapMinimum);
+    bitmap[index / 32] |= uint32_t{1} << (index % 32);
+  }
+}
+
 void CudfHiveDataSource::addDynamicFilter(
     column_index_t outputChannel,
     const std::shared_ptr<common::Filter>& filter) {
@@ -1002,9 +1045,9 @@ void CudfHiveDataSource::addDynamicFilter(
 
 void CudfHiveDataSource::addDynamicFilter(
     column_index_t outputChannel,
-    const common::FilterPtr& filter,
+    const common::FilterPtr& incoming,
     DynamicFilterMode mode) {
-  VELOX_CHECK_NOT_NULL(filter);
+  VELOX_CHECK_NOT_NULL(incoming);
   VELOX_CHECK_LT(outputChannel, outputType_->size());
 
   const auto& sourceName = outputSourceNames_[outputChannel];
@@ -1013,10 +1056,6 @@ void CudfHiveDataSource::addDynamicFilter(
   const bool isSupportedInteger = columnType == TINYINT() ||
       columnType == SMALLINT() || columnType == INTEGER() ||
       columnType == BIGINT();
-  const auto kind = filter->kind();
-  const bool isIntegerValues =
-      kind == common::FilterKind::kBigintValuesUsingHashTable ||
-      kind == common::FilterKind::kBigintValuesUsingBitmask;
   auto field = common::Subfield::create(sourceName);
 
   if (!isSupportedInteger) {
@@ -1024,44 +1063,43 @@ void CudfHiveDataSource::addDynamicFilter(
         "cuDF Hive scan cannot apply a dynamic filter to column: {}",
         sourceName);
   }
+  auto filter = incoming;
+  if (hasRepeatedColumns_) {
+    // Each delivery replaces this output's cumulative predicate. Keep the
+    // constraints on other aliases, including any join-replacing exact set.
+    aliasFilters_.insert_or_assign(outputChannel, OutputFilter{incoming, mode});
+    for (const auto& [other, predicate] : aliasFilters_) {
+      if (other == outputChannel || outputSourceNames_[other] != sourceName) {
+        continue;
+      }
+      common::Filter::merge(predicate.filter, filter);
+      if (predicate.mode == DynamicFilterMode::kFilterRows) {
+        mode = DynamicFilterMode::kFilterRows;
+      }
+    }
+  }
   if (partitionKeys_.contains(sourceName)) {
     dynamicPartitionKeyFilters_.insert_or_assign(field->clone(), filter);
     partitionFiltersCurrent_ = false;
     return;
   }
+  const auto kind = filter->kind();
   pruningFilters_.erase(*field);
   if (mode == DynamicFilterMode::kPruneRowGroups) {
     dynamicIntegerFilters_.erase(channel);
     dynamicFilters_.erase(*field);
     pruningFilters_.insert_or_assign(field->clone(), filter);
-  } else if (isIntegerValues) {
-    std::vector<int64_t> values;
-    if (kind == common::FilterKind::kBigintValuesUsingHashTable) {
-      values =
-          static_cast<const common::BigintValuesUsingHashTable*>(filter.get())
-              ->values();
-    } else {
-      values =
-          static_cast<const common::BigintValuesUsingBitmask*>(filter.get())
-              ->values();
-    }
+  } else if (
+      kind == common::FilterKind::kBigintValuesUsingHashTable ||
+      kind == common::FilterKind::kBigintValuesUsingBitmask) {
     dynamicIntegerFilters_.insert_or_assign(
         channel,
-        DynamicIntegerFilter{std::move(values), filter->testNull(), nullptr});
-    if (kind == common::FilterKind::kBigintValuesUsingBitmask) {
-      const auto& bitmask =
-          static_cast<const common::BigintValuesUsingBitmask&>(*filter);
-      auto& dynamicFilter = dynamicIntegerFilters_.at(channel);
-      dynamicFilter.bitmapMinimum = bitmask.min();
-      const auto span = static_cast<uint64_t>(bitmask.max()) -
-          static_cast<uint64_t>(bitmask.min());
-      dynamicFilter.bitmap.resize(span / 32 + 1, 0);
-      for (auto value : dynamicFilter.values) {
-        const auto index =
-            static_cast<uint64_t>(value) - static_cast<uint64_t>(bitmask.min());
-        dynamicFilter.bitmap[index / 32] |= uint32_t{1} << (index % 32);
-      }
-    }
+        kind == common::FilterKind::kBigintValuesUsingBitmask
+            ? DynamicIntegerFilter(
+                  *filter->as<common::BigintValuesUsingBitmask>(), columnType)
+            : DynamicIntegerFilter(
+                  *filter->as<common::BigintValuesUsingHashTable>(),
+                  columnType));
     dynamicFilters_.erase(*field);
   } else if (
       kind == common::FilterKind::kBigintRange ||
@@ -1293,10 +1331,9 @@ std::optional<RowVectorPtr> CudfHiveDataSource::next(
   totalRemainingFilterTime_.fetch_add(
       filterTimeUs * 1000, std::memory_order_relaxed);
 
-  if (!partitionKeyNames_.empty()) {
-    // Project to the output columns by name: the table holds the read columns
-    // and then the partition keys, while the output interleaves them. A
-    // partition key may be projected under several names.
+  if (!partitionKeyNames_.empty() || hasRepeatedColumns_) {
+    // Project read columns and partition keys to their requested positions,
+    // including multiple outputs backed by the same column.
     auto columns = cudfTable->release();
     std::unordered_map<std::string, size_t> columnIndices;
     for (size_t i = 0; i < readColumnNames_.size(); ++i) {

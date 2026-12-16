@@ -28,10 +28,11 @@
 
 namespace facebook::velox::cudf_velox::connector::hive {
 
-/// Owns a GPU hash set for one integer filter, reused across probe batches.
+/// Owns an INT32 or INT64 GPU hash set reused across probe batches.
+/// Use a bitmap for INT8 and INT16 probes.
 /// Input values are sorted. Values outside the probe type are ignored.
-/// Construction and use are stream ordered. The caller must finish
-/// pending uses before destroying the set or using it on another stream.
+/// The construction stream and memory resource must outlive the set. cuco
+/// frees the storage on that stream. Finish all probes before destruction.
 class CudfIntegerHashSet {
  public:
   CudfIntegerHashSet(

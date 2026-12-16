@@ -14,18 +14,18 @@
  * limitations under the License.
  */
 
+#include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <thrust/transform.h>
 
@@ -35,7 +35,51 @@
 
 namespace facebook::velox::cudf_velox::connector::hive {
 namespace {
-enum class FilterKind { kRange, kBitmap };
+enum class FilterKind { kRange, kBitmap, kHash };
+
+constexpr double kDesiredLoadFactor = 0.5;
+
+template <FilterKind kind, typename Fn>
+void dispatchSignedInteger(cudf::data_type type, Fn&& fn) {
+  // Even a full INT16 domain fits in an 8 KiB bitmap.
+  if constexpr (kind != FilterKind::kHash) {
+    if (type.id() == cudf::type_id::INT8) {
+      return fn.template operator()<int8_t>();
+    }
+    if (type.id() == cudf::type_id::INT16) {
+      return fn.template operator()<int16_t>();
+    }
+  }
+  switch (type.id()) {
+    case cudf::type_id::INT32:
+      return fn.template operator()<int32_t>();
+    case cudf::type_id::INT64:
+      return fn.template operator()<int64_t>();
+    default:
+      CUDF_FAIL("Unsupported input type for integer membership");
+  }
+}
+
+bool* prepareMask(
+    cudf::size_type size,
+    std::unique_ptr<cudf::column>& mask,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) {
+  if (!mask) {
+    mask = cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_id::BOOL8},
+        size,
+        cudf::mask_state::UNALLOCATED,
+        stream,
+        withTempMr(mr));
+  } else {
+    CUDF_EXPECTS(
+        mask->type().id() == cudf::type_id::BOOL8 && mask->size() == size &&
+            !mask->nullable(),
+        "Expected a non-nullable BOOL8 mask with one entry per input row");
+  }
+  return mask->mutable_view().data<bool>();
+}
 
 template <typename T, FilterKind kind>
 struct IntegerMembership {
@@ -68,6 +112,7 @@ struct IntegerMembership {
     }
   }
 };
+
 template <FilterKind kind>
 void applyIntegerFilter(
     const cudf::column_view& input,
@@ -79,41 +124,29 @@ void applyIntegerFilter(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
   const bool initialize = !mask;
-  if (initialize) {
-    mask = cudf::make_fixed_width_column(
-        cudf::data_type{cudf::type_id::BOOL8},
-        input.size(),
-        cudf::mask_state::UNALLOCATED,
-        stream,
-        mr);
-  }
-  auto output = mask->mutable_view();
-  cudf::type_dispatcher(input.type(), [&]<typename T>() {
-    if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-      const void* filterData = nullptr;
-      if constexpr (kind == FilterKind::kBitmap) {
-        filterData = filter.data<uint32_t>();
-      }
-      auto rows = cuda::counting_iterator<cudf::size_type>{0};
-      thrust::transform(
-          rmm::exec_policy_nosync(stream, mr),
-          rows,
-          rows + input.size(),
-          output.data<bool>(),
-          IntegerMembership<T, kind>{
-              input.data<T>(),
-              input.null_mask(),
-              input.offset(),
-              filterData,
-              filter.size(),
-              minimum,
-              maximum,
-              nullAllowed,
-              output.data<bool>(),
-              initialize});
-    } else {
-      CUDF_FAIL("Integer membership requires a signed integer column");
+  auto* output = prepareMask(input.size(), mask, stream, mr);
+  dispatchSignedInteger<kind>(input.type(), [&]<typename T>() {
+    const void* filterData = nullptr;
+    if constexpr (kind == FilterKind::kBitmap) {
+      filterData = filter.data<uint32_t>();
     }
+    auto rows = cuda::counting_iterator<cudf::size_type>{0};
+    thrust::transform(
+        rmm::exec_policy_nosync(stream, get_temp_mr()),
+        rows,
+        rows + input.size(),
+        output,
+        IntegerMembership<T, kind>{
+            input.data<T>(),
+            input.null_mask(),
+            input.offset(),
+            filterData,
+            filter.size(),
+            minimum,
+            maximum,
+            nullAllowed,
+            output,
+            initialize});
   });
 }
 
@@ -126,16 +159,13 @@ using IntegerSet = cuco::static_set<
     cuco::linear_probing<1, cuco::default_hash_function<Key>>,
     rmm::mr::polymorphic_allocator<Key>>;
 
-template <typename T>
-using HashKey = std::conditional_t<(sizeof(T) < sizeof(int32_t)), int32_t, T>;
-
 template <typename T, typename SetRef>
 struct HashMembership {
   const T* values;
   const cudf::bitmask_type* nulls;
   cudf::size_type offset;
   SetRef set;
-  HashKey<T> emptyKey;
+  T emptyKey;
   bool nullAllowed;
   bool* mask;
   bool initialize;
@@ -147,7 +177,7 @@ struct HashMembership {
     if (nulls && !cudf::bit_is_set(nulls, row + offset)) {
       return nullAllowed;
     }
-    const auto key = static_cast<HashKey<T>>(values[row]);
+    const auto key = values[row];
     return key != emptyKey && set.contains(key);
   }
 };
@@ -175,50 +205,51 @@ CudfIntegerHashSet::CudfIntegerHashSet(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr)
     : impl_(std::make_unique<Impl>()) {
+  CUDF_EXPECTS(
+      std::is_sorted(values.begin(), values.end()),
+      "Integer hash keys must be sorted");
   impl_->type = type;
-  cudf::type_dispatcher(type, [&]<typename T>() {
-    if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-      using Key = HashKey<T>;
-      std::vector<Key> keys;
-      keys.reserve(values.size());
-      Key emptyKey = std::numeric_limits<Key>::min();
-      for (auto value : values) {
-        if (value < std::numeric_limits<T>::min() ||
-            value > std::numeric_limits<T>::max()) {
-          continue;
-        }
-        keys.push_back(static_cast<Key>(value));
-        if (value == emptyKey) {
-          ++emptyKey;
-        }
+  dispatchSignedInteger<FilterKind::kHash>(type, [&]<typename Key>() {
+    std::vector<Key> keys;
+    keys.reserve(values.size());
+    Key emptyKey = std::numeric_limits<Key>::min();
+    for (auto value : values) {
+      if (value < std::numeric_limits<Key>::min() ||
+          value > std::numeric_limits<Key>::max()) {
+        continue;
       }
-      impl_->emptyKey = emptyKey;
-      auto& set = impl_->storage<Key>();
-      set = std::make_unique<IntegerSet<Key>>(
-          cuco::extent<uint32_t>{
-              static_cast<uint32_t>(std::max<size_t>(keys.size(), 1))},
-          0.25,
-          cuco::empty_key<Key>{emptyKey},
-          cuda::std::equal_to<Key>{},
-          cuco::linear_probing<1, cuco::default_hash_function<Key>>{},
-          cuco::cuda_thread_scope<cuda::thread_scope_device>{},
-          cuco::storage<1>{},
-          rmm::mr::polymorphic_allocator<Key>{mr},
-          stream);
-      if (!keys.empty()) {
-        rmm::device_uvector<Key> deviceKeys(keys.size(), stream, mr);
-        CUDF_CUDA_TRY(cudaMemcpyAsync(
-            deviceKeys.data(),
-            keys.data(),
-            keys.size() * sizeof(Key),
-            cudaMemcpyHostToDevice,
-            stream.get()));
-        set->insert_async(deviceKeys.begin(), deviceKeys.end(), stream);
-        stream.sync();
+      keys.push_back(static_cast<Key>(value));
+      if (value == emptyKey) {
+        ++emptyKey;
       }
-    } else {
-      CUDF_FAIL("Integer hash membership requires a signed integer column");
     }
+    impl_->emptyKey = emptyKey;
+    auto& set = impl_->storage<Key>();
+    set = std::make_unique<IntegerSet<Key>>(
+        cuco::extent<uint32_t>{
+            static_cast<uint32_t>(std::max<size_t>(keys.size(), 1))},
+        kDesiredLoadFactor,
+        cuco::empty_key<Key>{emptyKey},
+        cuda::std::equal_to<Key>{},
+        cuco::linear_probing<1, cuco::default_hash_function<Key>>{},
+        cuco::cuda_thread_scope<cuda::thread_scope_device>{},
+        cuco::storage<1>{},
+        rmm::mr::polymorphic_allocator<Key>{mr},
+        stream);
+    if (!keys.empty()) {
+      cuda::device_buffer<Key> deviceKeys(
+          stream, get_temp_mr(), keys.size(), cuda::no_init);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          deviceKeys.data(),
+          keys.data(),
+          keys.size() * sizeof(Key),
+          cudaMemcpyHostToDevice,
+          stream.get()));
+      set->insert_async(deviceKeys.begin(), deviceKeys.end(), stream);
+    }
+    // cuco initializes even an empty set asynchronously. A different stream
+    // may probe the set as soon as construction returns.
+    stream.sync();
   });
 }
 
@@ -232,37 +263,24 @@ void CudfIntegerHashSet::apply(
     rmm::device_async_resource_ref mr) const {
   CUDF_EXPECTS(input.type() == impl_->type, "Integer hash probe type mismatch");
   const bool initialize = !mask;
-  if (initialize) {
-    mask = cudf::make_fixed_width_column(
-        cudf::data_type{cudf::type_id::BOOL8},
-        input.size(),
-        cudf::mask_state::UNALLOCATED,
-        stream,
-        mr);
-  }
-  auto* output = mask->mutable_view().data<bool>();
-  cudf::type_dispatcher(input.type(), [&]<typename T>() {
-    if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-      using Key = HashKey<T>;
-      auto ref = impl_->storage<Key>()->ref(cuco::contains);
-      auto rows = cuda::counting_iterator<cudf::size_type>{0};
-      thrust::transform(
-          rmm::exec_policy_nosync(stream, mr),
-          rows,
-          rows + input.size(),
-          output,
-          HashMembership<T, decltype(ref)>{
-              input.data<T>(),
-              input.null_mask(),
-              input.offset(),
-              ref,
-              static_cast<Key>(impl_->emptyKey),
-              nullAllowed,
-              output,
-              initialize});
-    } else {
-      CUDF_FAIL("Integer hash membership requires a signed integer column");
-    }
+  auto* output = prepareMask(input.size(), mask, stream, mr);
+  dispatchSignedInteger<FilterKind::kHash>(input.type(), [&]<typename Key>() {
+    auto ref = impl_->storage<Key>()->ref(cuco::contains);
+    auto rows = cuda::counting_iterator<cudf::size_type>{0};
+    thrust::transform(
+        rmm::exec_policy_nosync(stream, get_temp_mr()),
+        rows,
+        rows + input.size(),
+        output,
+        HashMembership<Key, decltype(ref)>{
+            input.data<Key>(),
+            input.null_mask(),
+            input.offset(),
+            ref,
+            static_cast<Key>(impl_->emptyKey),
+            nullAllowed,
+            output,
+            initialize});
   });
 }
 

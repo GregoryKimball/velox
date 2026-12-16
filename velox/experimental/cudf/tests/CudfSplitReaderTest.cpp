@@ -22,6 +22,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/config/Config.h"
+#include "velox/exec/tests/utils/QueryAssertions.h"
 
 #include <cudf/ast/expressions.hpp>
 #include <cudf/types.hpp>
@@ -30,6 +31,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace facebook::velox::cudf_velox::connector::hive {
@@ -61,7 +63,7 @@ class CudfSplitReaderTest : public ::facebook::velox::cudf_velox::exec::test::
 
 TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
   auto properties = std::make_shared<config::ConfigBase>(
-      std::unordered_map<std::string, std::string>{});
+      std::unordered_map<std::string, std::string>{}, true);
   ::facebook::velox::connector::ConnectorQueryCtx context(
       pool_.get(),
       pool_.get(),
@@ -81,14 +83,16 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
   auto check = [&](const VectorPtr& values,
                    const TypePtr& declaredType,
                    bool matches,
-                   bool statistics = true) {
+                   bool statistics = true,
+                   const std::vector<std::string>& physicalNames = {"c0"}) {
     SCOPED_TRACE(
         fmt::format(
             "file: {}, declared: {}",
             values->type()->toString(),
             declaredType->toString()));
     auto file = common::testutil::TempFilePath::create();
-    auto data = makeRowVector({"c0"}, {values});
+    auto data = makeRowVector(
+        physicalNames, std::vector<VectorPtr>(physicalNames.size(), values));
     if (statistics) {
       writeToFile(file->getPath(), data);
     } else {
@@ -152,6 +156,12 @@ TEST_F(CudfSplitReaderTest, dynamicFilterChecksParsedIntegerSchema) {
   decimal->setType(DECIMAL(9, 2));
   check(decimal, BIGINT(), false);
   check(makeFlatVector<int64_t>({1, 2, 3}), BIGINT(), false, false);
+  properties->set(
+      ::facebook::velox::connector::hive::HiveConfig::
+          kFileColumnNamesReadAsLowerCaseSession,
+      "true");
+  check(values.back(), BIGINT(), true, true, {"C0"});
+  check(values.back(), BIGINT(), false, true, {"c0", "C0"});
 }
 
 TEST_F(
@@ -169,8 +179,14 @@ TEST_F(
   FileHandleFactory files(
       std::make_unique<FileHandleCache>(1'000),
       std::make_unique<FileHandleGenerator>());
-  const auto rowType = ROW({"key", "narrow", "missing"}, BIGINT());
-  for (const auto& unavailable : {"narrow", "missing"}) {
+  const auto rowType =
+      ROW({"key", "narrow", "missing", "unsupported"},
+          {BIGINT(), BIGINT(), BIGINT(), HUGEINT()});
+  // A missing file column and a width mismatch are detected in the footer.
+  // The other two predicates can be discarded before opening the file.
+  const std::vector<std::pair<std::string, size_t>> cases{
+      {"narrow", 2}, {"missing", 2}, {"unsupported", 1}, {"unprojected", 1}};
+  for (const auto& [unavailable, expectedFilters] : cases) {
     SCOPED_TRACE(unavailable);
     common::SubfieldFilters filters;
     filters.emplace(
@@ -195,10 +211,79 @@ TEST_F(
         &filters);
     dwio::common::RuntimeStats stats;
     reader.prepareSplit(stats);
+    EXPECT_EQ(reader.numDynamicFilters(), expectedFilters);
     // The usable predicate rejects every group, even though the other
     // predicate cannot be evaluated from this file's statistics.
     EXPECT_TRUE(reader.dynamicFiltersSatisfied());
   }
+}
+
+TEST_F(CudfSplitReaderTest, dynamicFilterSelectsRowGroups) {
+  auto file = common::testutil::TempFilePath::create();
+  auto negative = makeNamedRowVector("key", makeFlatVector<int64_t>({-9, -3}));
+  auto nulls = makeNamedRowVector(
+      "key", makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt}));
+  auto positive = makeNamedRowVector("key", makeFlatVector<int64_t>({2, 5}));
+  writeToFile(file->getPath(), {negative, nulls, positive});
+  auto rowType = asRowType(negative->type());
+  auto properties = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  auto context = makeConnectorQueryCtx(properties.get());
+  FileHandleFactory files(
+      std::make_unique<FileHandleCache>(1'000),
+      std::make_unique<FileHandleGenerator>());
+
+  auto check = [&](common::FilterPtr filter,
+                   const std::vector<RowVectorPtr>& expected,
+                   bool collectStats = true) {
+    SCOPED_TRACE(filter->toString());
+    common::SubfieldFilters filters;
+    filters.emplace(common::Subfield("key"), filter);
+    auto ioStats = collectStats ? std::make_shared<IoStats>() : nullptr;
+    CudfSplitReader reader(
+        CudfHiveConnectorSplitBuilder(file->getPath()).build(),
+        makeTableHandle("parquet_table", rowType),
+        rowType,
+        rowType->names(),
+        &files,
+        ioExecutor_.get(),
+        context.get(),
+        std::make_shared<CudfHiveConfig>(properties),
+        std::make_shared<io::IoStatistics>(),
+        ioStats,
+        nullptr,
+        &filters);
+    dwio::common::RuntimeStats stats;
+    ASSERT_EQ(reader.fileMetaDatas().front().row_groups.size(), 3);
+    reader.prepareSplit(stats);
+    std::vector<RowVectorPtr> actual;
+    while (auto chunk = reader.next(100)) {
+      actual.push_back(
+          with_arrow::toVeloxColumn(
+              chunk->table->view(),
+              pool_.get(),
+              rowType,
+              reader.stream(),
+              cudf::get_current_device_resource_ref()));
+      reader.stream().sync();
+    }
+    if (expected.empty()) {
+      EXPECT_TRUE(actual.empty());
+    } else {
+      ::facebook::velox::exec::test::assertEqualResults(expected, actual);
+    }
+    if (ioStats) {
+      const auto counters = ioStats->stats();
+      EXPECT_EQ(counters.at("cudfSelectedRowGroups").sum, expected.size());
+      EXPECT_EQ(
+          counters.at("cudfDynamicFilterSkippedRowGroups").sum,
+          3 - expected.size());
+    }
+  };
+  check(std::make_shared<common::BigintRange>(-9, -3, false), {negative});
+  check(std::make_shared<common::BigintRange>(-9, -3, true), {negative, nulls});
+  check(std::make_shared<common::AlwaysFalse>(), {});
+  check(std::make_shared<common::BigintRange>(2, 5, false), {positive}, false);
 }
 
 TEST_F(CudfSplitReaderTest, setsPushdownFilterAfterReadingMetadata) {

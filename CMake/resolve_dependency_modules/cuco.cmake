@@ -13,28 +13,32 @@
 # limitations under the License.
 include_guard(GLOBAL)
 
-# Match the cuCollections revision used by the bundled RAPIDS release.
-set(
-  VELOX_CUCO_SOURCE_URL
-  "https://github.com/NVIDIA/cuCollections/archive/8ed532dc0ba3ba664d1d41027269908ddcde04c8.tar.gz"
-)
-set(
-  VELOX_CUCO_BUILD_SHA256_CHECKSUM
-  676f95da52d8ac6a6b3f494b33757112755322685d010dfa30779e200b412ec6
-)
-velox_resolve_dependency_url(CUCO)
+# Use the same cuCollections revision as the pinned cuDF release.
+include("${CMAKE_CURRENT_LIST_DIR}/rapids-cmake-source.cmake")
+FetchContent_MakeAvailable(rapids-cmake)
+FetchContent_GetProperties(rapids-cmake SOURCE_DIR VELOX_RAPIDS_CMAKE_SOURCE_DIR)
 block()
-  # Use the RAPIDS tooling from the same release as the bundled cuDF.
-  include("${CMAKE_CURRENT_LIST_DIR}/rapids-cmake-source.cmake")
-  set(rapids-cmake-sha ${VELOX_rapids_cmake_COMMIT})
+  file(READ "${VELOX_RAPIDS_CMAKE_SOURCE_DIR}/rapids-cmake/cpm/versions.json" versions)
+  string(JSON VELOX_cuco_SOURCE_URL GET "${versions}" packages cuco url)
+  string(JSON checksum GET "${versions}" packages cuco url_hash)
+  string(REPLACE "SHA256=" "" VELOX_cuco_BUILD_SHA256_CHECKSUM "${checksum}")
+  velox_resolve_dependency_url(cuco)
+
+  # Otherwise cuco downloads RAPIDS.cmake from the main branch.
+  file(
+    WRITE
+    "${FETCHCONTENT_BASE_DIR}/cuco-build/CUCO_RAPIDS.cmake"
+    "include(\"${VELOX_RAPIDS_CMAKE_SOURCE_DIR}/RAPIDS.cmake\")\n"
+  )
   set(BUILD_TESTS OFF)
   set(BUILD_BENCHMARKS OFF)
   set(BUILD_EXAMPLES OFF)
   set(INSTALL_CUCO OFF)
   FetchContent_Declare(
     cuco
-    URL ${VELOX_CUCO_SOURCE_URL}
-    URL_HASH ${VELOX_CUCO_BUILD_SHA256_CHECKSUM}
+    URL ${VELOX_cuco_SOURCE_URL}
+    URL_HASH ${VELOX_cuco_BUILD_SHA256_CHECKSUM}
+    UPDATE_DISCONNECTED 1
   )
   FetchContent_MakeAvailable(cuco)
 endblock()

@@ -284,6 +284,9 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Table column name of each output column, in 'outputType_' order.
   std::vector<std::string> outputSourceNames_;
 
+  // A repeated physical column is read once and projected to each alias.
+  bool hasRepeatedColumns_{false};
+
   // Types of the output and materialized columns, by table column name.
   std::unordered_map<std::string, TypePtr> columnTypes_;
 
@@ -320,9 +323,25 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // no split reader.
   bool splitSkipped_{false};
 
+  // The driver sends cumulative predicates per output, including aliases
+  // that need to be intersected before filtering their shared input column.
+  struct OutputFilter {
+    common::FilterPtr filter;
+    DynamicFilterMode mode;
+  };
+  std::unordered_map<column_index_t, OutputFilter> aliasFilters_;
+
   // Holds an exact integer filter and its lazily copied device values.
   struct DynamicIntegerFilter {
-    // Sorted host values for reader bounds and device representation.
+    // Build one host representation for the probe width and key density.
+    template <typename Filter>
+    DynamicIntegerFilter(const Filter& filter, const TypePtr& probeType);
+
+    // Bounds from the original filter, independent of key order.
+    int64_t minimum;
+    int64_t maximum;
+
+    // Sorted keys for sparse hash membership.
     std::vector<int64_t> values;
 
     // Preserves SQL filter semantics for null probe values.
@@ -331,8 +350,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
     // Device copy of the packed bitmap, reused across probe batches.
     std::unique_ptr<cudf::column> deviceBitmap;
 
-    // The CPU bitmask filter's exact representation, copied once to
-    // deviceBitmap.
+    // Dense sets and narrow integer keys use a packed bitmap.
     std::vector<uint32_t> bitmap{};
 
     // Key represented by bit zero of the bitmap.
@@ -351,7 +369,7 @@ class CudfHiveDataSource : public DataSource, public NvtxHelper {
   // Bounds that can be used by the split reader alone.
   common::SubfieldFilters pruningFilters_;
 
-  // Keeps exact integer filters indexed by their output channel.
+  // Keeps exact integer filters indexed by their physical column.
   std::unordered_map<column_index_t, DynamicIntegerFilter>
       dynamicIntegerFilters_;
 
