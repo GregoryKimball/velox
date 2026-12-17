@@ -563,6 +563,18 @@ void CudfConfig::initialize(
         it->second);
     dynamicFilterMaxDistinctKeys = limit.value();
   }
+  if (auto it = config.find(kCudfJoinOutputBatchBytes); it != config.end()) {
+    joinOutputBatchBytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(joinOutputBatchBytes, 0, kCudfJoinOutputBatchBytes);
+  }
+  if (auto it = config.find(kCudfJoinOutputBatchRows); it != config.end()) {
+    joinOutputBatchRows = folly::to<int32_t>(it->second);
+    VELOX_USER_CHECK_GT(joinOutputBatchRows, 0, kCudfJoinOutputBatchRows);
+  }
+  if (auto it = config.find(kCudfJoinMaxPairsPerBatch); it != config.end()) {
+    joinMaxPairsPerBatch = folly::to<int32_t>(it->second);
+    VELOX_USER_CHECK_GT(joinMaxPairsPerBatch, 0, kCudfJoinMaxPairsPerBatch);
+  }
   if (config.find(kCudfDebugEnabled) != config.end()) {
     debugEnabled = folly::to<bool>(config[kCudfDebugEnabled]);
   }

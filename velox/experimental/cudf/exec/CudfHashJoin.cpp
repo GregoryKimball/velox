@@ -46,8 +46,11 @@
 #include <cudf/reshape.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/strings/attributes.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -68,6 +71,61 @@
 namespace facebook::velox::cudf_velox {
 
 namespace {
+
+// A string gather can need rows + 1 offsets.
+constexpr auto kMaxGatherRows = std::numeric_limits<cudf::size_type>::max() - 1;
+
+bool supportsBoundedGather(const RowTypePtr& type) {
+  return std::all_of(
+      type->children().begin(), type->children().end(), [](const auto& child) {
+        auto dtype = tryVeloxToCudfDataType(child);
+        return dtype &&
+            (cudf::is_fixed_width(*dtype) ||
+             dtype->id() == cudf::type_id::STRING);
+      });
+}
+
+// Build contiguous probe ranges from exact match counts. Only copy per-row
+// counts to the host if the result actually needs partitioning. A single
+// probe row may have more matches than the pair budget and cannot be split by
+// libcudf's row-range API.
+std::vector<cudf::size_type> boundedProbeRangeEnds(
+    const cudf::join_match_context& context,
+    cudf::size_type pairBudget,
+    cuda::stream_ref stream) {
+  const auto totalPairs = context.output_size(stream);
+  if (totalPairs == 0) {
+    return {};
+  }
+  const auto counts = context.match_counts();
+  const auto rows = static_cast<cudf::size_type>(counts.size());
+  if (totalPairs <= static_cast<size_t>(pairBudget) && rows <= kMaxGatherRows) {
+    return {rows};
+  }
+  std::vector<cudf::size_type> hostCounts(rows);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+      hostCounts.data(),
+      counts.data(),
+      hostCounts.size() * sizeof(cudf::size_type),
+      cudaMemcpyDeviceToHost,
+      stream.get()));
+  stream.sync();
+
+  std::vector<cudf::size_type> ends;
+  cudf::size_type begin = 0;
+  int64_t pairs = 0;
+  for (cudf::size_type row = 0; row < rows; ++row) {
+    if (row - begin == kMaxGatherRows ||
+        (pairs != 0 && pairs + hostCounts[row] > pairBudget)) {
+      ends.push_back(row);
+      begin = row;
+      pairs = 0;
+    }
+    pairs += hostCounts[row];
+  }
+  ends.push_back(rows);
+  return ends;
+}
 
 bool isOrdinarySignedInteger(const TypePtr& type) {
   return type == TINYINT() || type == SMALLINT() || type == INTEGER() ||
@@ -271,6 +329,7 @@ vector_size_t filteredOutputNumRows(
 void CudfHashJoinProbe::doClose() {
   // Wait for this probe's reads before releasing the state they read, even if
   // Operator::close() throws.
+  auto boundedInput = boundedProbe_ ? std::move(input_) : nullptr;
   std::exception_ptr closeError;
   try {
     Operator::close();
@@ -281,6 +340,8 @@ void CudfHashJoinProbe::doClose() {
   common::testutil::TestValue::adjust(
       "facebook::velox::cudf_velox::CudfHashJoinProbe::doClose::afterWaitForCompletion",
       this);
+  boundedProbe_.reset();
+  boundedInput.reset();
   filterEvaluator_.reset();
   scalars_.clear();
   tree_ = {};
@@ -485,6 +546,25 @@ CudfHashJoinProbe::CudfHashJoinProbe(
       joinNode_(joinNode),
       probeType_(joinNode_->sources()[0]->outputType()),
       buildType_(joinNode_->sources()[1]->outputType()) {
+  if (joinNode_->isInnerJoin()) {
+    const auto& query = driverCtx->queryConfig();
+    const auto& defaults = CudfConfig::getInstance();
+    boundedOutputBytes_ = query.get<int64_t>(
+        CudfConfig::kCudfJoinOutputBatchBytes, defaults.joinOutputBatchBytes);
+    VELOX_USER_CHECK_GE(
+        boundedOutputBytes_, 0, CudfConfig::kCudfJoinOutputBatchBytes);
+    if (boundedOutputBytes_ > 0) {
+      const auto batchRows = query.get<int32_t>(
+          CudfConfig::kCudfJoinOutputBatchRows, defaults.joinOutputBatchRows);
+      const auto pairBudget = query.get<int32_t>(
+          CudfConfig::kCudfJoinMaxPairsPerBatch, defaults.joinMaxPairsPerBatch);
+      VELOX_USER_CHECK_GT(batchRows, 0, CudfConfig::kCudfJoinOutputBatchRows);
+      VELOX_USER_CHECK_GT(pairBudget, 0, CudfConfig::kCudfJoinMaxPairsPerBatch);
+      boundedOutputRows_ = std::min(batchRows, kMaxGatherRows);
+      boundedIndexPairs_ = std::min(pairBudget, kMaxGatherRows);
+    }
+  }
+
   auto const& leftKeys = joinNode_->leftKeys(); // probe keys
   auto const& rightKeys = joinNode_->rightKeys(); // build keys
 
@@ -913,6 +993,188 @@ cudf::table_view CudfHashJoinProbe::extendedBuildTable(
     return buildView;
   }
   return cachedExtendedRightViews_[batchIndex];
+}
+
+CudfHashJoinProbe::GatherSizing CudfHashJoinProbe::gatherSizing(
+    cudf::table_view table,
+    cudf::size_type maxRows,
+    cuda::stream_ref stream) {
+  GatherSizing sizing{0, maxRows};
+  for (auto col : table) {
+    // Allow one byte per row for validity, excluding allocation padding.
+    ++sizing.bytesPerRow;
+    if (cudf::is_fixed_width(col.type())) {
+      sizing.bytesPerRow += cudf::size_of(col.type());
+      continue;
+    }
+    VELOX_CHECK(col.type().id() == cudf::type_id::STRING);
+    // Use max, not mean, since fanout can repeatedly select the widest value.
+    cudf::size_type maxBytes = 0;
+    if (col.size() != 0 && col.null_count() != col.size()) {
+      auto lengths = cudf::strings::count_bytes(
+          cudf::strings_column_view(col), stream, tempMrs());
+      auto max = cudf::reduce(
+          lengths->view(),
+          *cudf::make_max_aggregation<cudf::reduce_aggregation>(),
+          cudf::data_type{cudf::type_id::INT32},
+          stream,
+          tempMrs());
+      if (max->is_valid(stream)) {
+        maxBytes =
+            static_cast<cudf::numeric_scalar<cudf::size_type>*>(max.get())
+                ->value(stream);
+      }
+    }
+    if (maxBytes > 0) {
+      // Stay within the 32-bit string character limit independently of the
+      // configured byte budget or libcudf's large strings setting.
+      sizing.maxRows = std::min(
+          sizing.maxRows,
+          std::max<cudf::size_type>(1, kMaxGatherRows / maxBytes));
+    }
+    // Allow for the trailing offset and either 32- or 64-bit offsets.
+    sizing.bytesPerRow += maxBytes + 2 * sizeof(int64_t);
+  }
+  return sizing;
+}
+
+RowVectorPtr CudfHashJoinProbe::boundedInnerOutput(
+    cudf::table_view probeView,
+    cuda::stream_ref stream) {
+  const bool hasFilter = joinNode_->filter() != nullptr;
+  const bool gatherForFilter = hasFilter && !useAstFilter_;
+  const auto& buildTables = hashObject_->tables;
+  const auto& hashJoins = hashObject_->hashJoins;
+  if (!boundedProbe_) {
+    auto& progress = boundedProbe_.emplace();
+    progress.extendedProbe =
+        extendProbeTable(probeView, progress.precomputed, stream);
+    progress.probeSizing = gatherSizing(
+        gatherForFilter ? probeView
+                        : probeView.select(outputLayout_.probeColumnIndices()),
+        boundedOutputRows_,
+        stream);
+    boundedBuildSizing_.resize(buildTables.size());
+  }
+
+  auto& progress = *boundedProbe_;
+  const auto finishInput = [&]() {
+    boundedProbe_.reset();
+    input_.reset();
+    finished_ = noMoreInput_;
+  };
+  while (progress.buildIndex < buildTables.size()) {
+    const auto buildIndex = progress.buildIndex;
+    auto buildView = buildTables[buildIndex]->view();
+    const auto& hashJoin = hashJoins[buildIndex];
+    VELOX_CHECK_NOT_NULL(hashJoin);
+
+    if (!progress.partition.left_table_context) {
+      auto context = hashJoin->inner_join_match_context(
+          probeView.select(leftKeyIndices_), stream, tempMrs());
+      progress.rangeEnds =
+          boundedProbeRangeEnds(context, boundedIndexPairs_, stream);
+      if (progress.rangeEnds.empty()) {
+        ++progress.buildIndex;
+        continue;
+      }
+      progress.partition.left_table_context =
+          std::make_unique<cudf::join_match_context>(std::move(context));
+      progress.nextRange = 0;
+      auto& buildSizing = boundedBuildSizing_[buildIndex];
+      if (!buildSizing) {
+        buildSizing = gatherSizing(
+            gatherForFilter
+                ? buildView
+                : buildView.select(outputLayout_.buildColumnIndices()),
+            boundedOutputRows_,
+            stream);
+      }
+      const auto rowBytes = std::max<uint64_t>(
+          1, progress.probeSizing.bytesPerRow + buildSizing->bytesPerRow);
+      progress.gatherRows = std::clamp<uint64_t>(
+          boundedOutputBytes_ / rowBytes,
+          1,
+          std::min(progress.probeSizing.maxRows, buildSizing->maxRows));
+    }
+
+    if (!progress.probeIndices) {
+      const auto nextRange = progress.nextRange++;
+      progress.partition.left_start_idx =
+          nextRange == 0 ? 0 : progress.rangeEnds[nextRange - 1];
+      progress.partition.left_end_idx = progress.rangeEnds[nextRange];
+      auto [probeIndices, buildIndices] = hashJoin->partitioned_inner_join(
+          progress.partition, stream, tempMrs());
+      if (probeIndices->size() != 0) {
+        addRuntimeStat(
+            "boundedJoinIndexPairs", RuntimeCounter(probeIndices->size()));
+      }
+      progress.probeIndices = std::move(probeIndices);
+      progress.buildIndices = std::move(buildIndices);
+      progress.offset = 0;
+    }
+
+    const auto numRows = std::min(
+        progress.gatherRows, progress.probeIndices->size() - progress.offset);
+    JoinOutput output{nullptr, 0};
+    if (numRows != 0) {
+      const auto probeIndices = cudf::column_view{
+          cudf::device_span<const cudf::size_type>{*progress.probeIndices}
+              .subspan(progress.offset, numRows)};
+      const auto buildIndices = cudf::column_view{
+          cudf::device_span<const cudf::size_type>{*progress.buildIndices}
+              .subspan(progress.offset, numRows)};
+      if (gatherForFilter) {
+        output = filteredOutput(
+            probeView,
+            probeIndices,
+            buildView,
+            buildIndices,
+            nullptr,
+            {},
+            stream);
+      } else if (hasFilter) {
+        auto [filteredProbe, filteredBuild] = CudfJoinIndices::filter(
+            progress.extendedProbe,
+            extendedBuildTable(buildIndex, buildView),
+            probeIndices,
+            buildIndices,
+            tree_.back(),
+            stream);
+        if (filteredProbe->size() != 0) {
+          output = unfilteredOutput(
+              probeView,
+              CudfJoinIndices::view(*filteredProbe),
+              buildView,
+              CudfJoinIndices::view(*filteredBuild),
+              stream);
+        }
+      } else {
+        output = unfilteredOutput(
+            probeView, probeIndices, buildView, buildIndices, stream);
+      }
+      progress.offset += numRows;
+    }
+    if (progress.offset == progress.probeIndices->size()) {
+      progress.probeIndices.reset();
+      progress.buildIndices.reset();
+      if (progress.nextRange == progress.rangeEnds.size()) {
+        progress.partition.left_table_context.reset();
+        ++progress.buildIndex;
+      }
+    }
+
+    const bool done = progress.buildIndex == buildTables.size();
+    if (done) {
+      finishInput();
+    }
+    if (done || output.numRows != 0) {
+      return makeJoinOutput(
+          pool(), outputType_, output.numRows, std::move(output.table), stream);
+    }
+  }
+  finishInput();
+  return nullptr;
 }
 
 std::vector<CudfHashJoinProbe::JoinOutput> CudfHashJoinProbe::innerJoin(
@@ -1935,6 +2197,14 @@ RowVectorPtr CudfHashJoinProbe::doGetOutput() {
   // Use getTableView() to avoid expensive materialization for packed_table.
   // cudfInput is staying alive until the table view is no longer needed.
   auto leftTableView = cudfInput->getTableView();
+  if (boundedOutputBytes_ > 0 &&
+      (boundedProbe_ ||
+       (supportsBoundedGather(outputType_) &&
+        (!joinNode_->filter() || useAstFilter_ ||
+         (supportsBoundedGather(probeType_) &&
+          supportsBoundedGather(buildType_)))))) {
+    return boundedInnerOutput(leftTableView, stream);
+  }
   if (CudfConfig::getInstance().debugEnabled) {
     VLOG(1) << "Probe table number of columns: " << leftTableView.num_columns();
     VLOG(1) << "Probe table number of rows: " << leftTableView.num_rows();
