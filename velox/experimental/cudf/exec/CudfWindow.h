@@ -70,6 +70,12 @@ class CudfWindow : public CudfOperatorBase {
       "cudfWindowBoundedRankGatherRows"};
   static constexpr std::string_view kKeysOnlyRankRows{
       "cudfWindowKeysOnlyRankRows"};
+  static constexpr std::string_view kRankFilterInputRows{
+      "cudfWindowRankFilterInputRows"};
+  static constexpr std::string_view kRankFilterLocalPrunedRows{
+      "cudfWindowRankFilterLocalPrunedRows"};
+  static constexpr std::string_view kRankFilterGlobalPrunedRows{
+      "cudfWindowRankFilterGlobalPrunedRows"};
 
   CudfWindow(
       int32_t operatorId,
@@ -89,6 +95,10 @@ class CudfWindow : public CudfOperatorBase {
   static bool isSupportedWindowFunction(
       const std::string& baseName,
       size_t numArgs);
+
+  /// Called by the cuDF compiler only for the next GPU filter in this driver.
+  /// Checks the direct plan edge and exact filter expression before pruning.
+  void maybePushRankFilter(const core::FilterNode& filter);
 
   bool needsInput() const override {
     return !noMoreInput_;
@@ -112,15 +122,26 @@ class CudfWindow : public CudfOperatorBase {
  private:
   cudf::table_view boundedRankInput() const;
 
+  CudfVectorPtr pruneRankInput(CudfVectorPtr input);
+
+  std::unique_ptr<cudf::column> rankSortOrder(
+      const cudf::table_view& keys,
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) const;
+
   std::unique_ptr<cudf::table> sortBoundedRankKeys(
       const cudf::table_view& keys,
       rmm::device_async_resource_ref mr);
 
   void prepareKeysOnlyRank(rmm::device_async_resource_ref mr);
 
-  void computeBoundedRank(
+  std::unique_ptr<cudf::column> computeBoundedRank(
       const cudf::table_view& sortedKeys,
-      rmm::device_async_resource_ref mr);
+      cuda::stream_ref stream,
+      rmm::device_async_resource_ref mr) const;
+
+  void pruneRankOutput();
+  void releaseBoundedRankInputs();
 
   std::unique_ptr<cudf::table> gatherKeysOnlyRankPayload(
       const cudf::column_view& indices,
@@ -134,6 +155,7 @@ class CudfWindow : public CudfOperatorBase {
       const cudf::table_view& partitionKeys,
       const std::vector<std::pair<size_t, std::string>>& pendingRanks,
       std::vector<std::unique_ptr<cudf::column>>& windowResultCols,
+      cudf::size_type numRows,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const;
 
@@ -195,6 +217,8 @@ class CudfWindow : public CudfOperatorBase {
   cudf::size_type rankOutputBatchRows_{0};
   cudf::size_type rankOutputOffset_{0};
   bool rankKeysOnlyEnabled_{false};
+  std::optional<int64_t> rankFilterLimit_;
+  int64_t rankFilterInputRows_{0};
   std::unique_ptr<cudf::table> rankInput_;
   std::unique_ptr<cudf::column> rankOrder_;
   std::unique_ptr<cudf::column> rankResult_;

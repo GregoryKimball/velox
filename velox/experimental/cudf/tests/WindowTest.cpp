@@ -434,6 +434,139 @@ TEST_F(CudfWindowTest, rankWithCpuWindowOverride) {
   EXPECT_TRUE(hasGpuFilter);
 }
 
+TEST_F(CudfWindowTest, rankFilterPrunesLocalAndGlobalLosers) {
+  using namespace facebook::velox::cudf_velox;
+  const auto data = makeRowVector(
+      {"category", "sales", "id"},
+      {makeNullableFlatVector<std::string>(
+           {"x", "x", "x", "x", {}, {}, {}, "x", "x", "x", "x", {}, {}}),
+       makeNullableFlatVector<int128_t>(
+           {100, 90, 90, 70, 90, {}, {}, 90, 60, 60, {}, 100, 90},
+           DECIMAL(38, 2)),
+       makeFlatIdentityVector<int64_t>(13)});
+  const std::vector<RowVectorPtr> batches{
+      std::dynamic_pointer_cast<RowVector>(data->slice(0, 7)),
+      std::dynamic_pointer_cast<RowVector>(data->slice(7, 6))};
+  const auto expected = makeRowVector(
+      {"id", "r"},
+      {makeFlatVector<int64_t>({11, 4, 12, 0, 1, 2, 7}),
+       makeFlatVector<int64_t>({1, 2, 2, 1, 2, 2, 2})});
+  for (const auto* predicate : {"r <= 2", "3 > r", "r <= cast(2 as bigint)"}) {
+    SCOPED_TRACE(predicate);
+    const auto plan =
+        PlanBuilder()
+            .values(batches)
+            .window(
+                {"rank() over (partition by category order by sales desc nulls last) as r"})
+            .filter(predicate)
+            .project({"id", "r"})
+            .planNode();
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      TaskPtr task;
+      auto result = AssertQueryBuilder(plan)
+                        .config(CudfFromVelox::kGpuBatchSizeRows, "1")
+                        .config(CudfConfig::kCudfWindowRankOutputBatchRows, "2")
+                        .config(
+                            CudfConfig::kCudfWindowRankFilterEnabled,
+                            enabled ? "true" : "false")
+                        .copyResults(pool(), task);
+      velox::test::assertEqualVectors(expected, result);
+      const auto gather =
+          windowRuntimeStat(task, CudfWindow::kBoundedRankGatherRows, 2);
+      ASSERT_TRUE(gather.has_value());
+      EXPECT_EQ(gather->sum, enabled ? 7 : 13);
+      const auto input =
+          windowRuntimeStat(task, CudfWindow::kRankFilterInputRows, 2);
+      EXPECT_EQ(input.has_value(), enabled);
+      if (enabled) {
+        const auto local =
+            windowRuntimeStat(task, CudfWindow::kRankFilterLocalPrunedRows, 2);
+        const auto global =
+            windowRuntimeStat(task, CudfWindow::kRankFilterGlobalPrunedRows, 2);
+        ASSERT_TRUE(input && local && global);
+        EXPECT_EQ(input->sum, 13);
+        EXPECT_EQ(local->sum, 2);
+        EXPECT_EQ(global->sum, 4);
+      }
+      bool hasFilter = false;
+      for (const auto& pipeline : task->taskStats().pipelineStats) {
+        for (const auto& op : pipeline.operatorStats) {
+          hasFilter |= op.operatorType == "CudfFilterProject";
+        }
+      }
+      EXPECT_TRUE(hasFilter);
+    }
+  }
+}
+
+TEST_F(CudfWindowTest, rankFilterRejectsUnprovenPredicates) {
+  using namespace facebook::velox::cudf_velox;
+  const auto data = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int32_t>({1, 1, 1, 1}),
+       makeFlatVector<int64_t>({2, 3, 1, 4})});
+  const auto batches = split(data, 2);
+  for (const std::string_view predicate :
+       {"",
+        "v <= 2",
+        "r >= 2",
+        "r <= v",
+        "r <= 2 OR v = 1",
+        "r <= 2 AND v > 2",
+        "below_project"}) {
+    SCOPED_TRACE(predicate);
+    auto builder = PlanBuilder();
+    builder.values(batches).window(
+        {"rank() over (partition by p order by v desc) as r"});
+    if (predicate == "below_project") {
+      builder.project({"p", "v", "r + 1 as r"}).filter("r <= 2");
+    } else if (!predicate.empty()) {
+      builder.filter(std::string(predicate));
+    }
+
+    const auto plan = builder.planNode();
+    const auto expected =
+        AssertQueryBuilder(plan)
+            .config(CudfFromVelox::kGpuBatchSizeRows, "1")
+            .config(CudfConfig::kCudfWindowRankOutputBatchRows, "2")
+            .copyResults(pool());
+    TaskPtr task;
+    const auto result =
+        AssertQueryBuilder(plan)
+            .config(CudfFromVelox::kGpuBatchSizeRows, "1")
+            .config(CudfConfig::kCudfWindowRankOutputBatchRows, "2")
+            .config(CudfConfig::kCudfWindowRankFilterEnabled, "true")
+            .copyResults(pool(), task);
+    velox::test::assertEqualVectors(expected, result);
+    EXPECT_FALSE(windowRuntimeStat(task, CudfWindow::kRankFilterInputRows, 2)
+                     .has_value());
+  }
+}
+
+TEST_F(CudfWindowTest, rankFilterEmptyBound) {
+  using namespace facebook::velox::cudf_velox;
+  const auto data = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int32_t>({1, 1, 1}), makeFlatVector<int64_t>({2, 3, 1})});
+  const auto plan =
+      PlanBuilder()
+          .values({data})
+          .window({"rank() over (partition by p order by v desc) as r"})
+          .filter("r < 1")
+          .planNode();
+  auto task = AssertQueryBuilder(plan)
+                  .config(CudfConfig::kCudfWindowRankOutputBatchRows, "2")
+                  .config(CudfConfig::kCudfWindowRankFilterEnabled, "true")
+                  .assertEmptyResults();
+  const auto local =
+      windowRuntimeStat(task, CudfWindow::kRankFilterLocalPrunedRows);
+  ASSERT_TRUE(local.has_value());
+  EXPECT_EQ(local->sum, 3);
+  EXPECT_FALSE(
+      windowRuntimeStat(task, CudfWindow::kBoundedRankGatherRows).has_value());
+}
+
 TEST_F(CudfWindowTest, keysOnlyRankHotPartitionWithPackedSources) {
   using namespace facebook::velox::cudf_velox;
   const auto makeInput = [&](std::vector<int64_t> sales,

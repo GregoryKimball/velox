@@ -103,6 +103,8 @@ struct CudfConfig {
       "cudf.window_rank_output_batch_rows"};
   static constexpr const char* kCudfWindowRankKeysOnlyEnabled{
       "cudf.window_rank_keys_only_enabled"};
+  static constexpr const char* kCudfWindowRankFilterEnabled{
+      "cudf.window_rank_filter_enabled"};
   static constexpr const char* kCudfWindowCpuFallback{
       "cudf.window_cpu_fallback"};
 
@@ -295,6 +297,9 @@ struct CudfConfig {
   /// For eligible bounded RANK windows with multiple input batches, sort
   /// only the keys and gather payload directly from the original batches.
   bool windowRankKeysOnlyEnabled{false};
+
+  /// Push a verified immediate RANK upper-bound filter into bounded RANK.
+  bool windowRankFilterEnabled{false};
 
   /// Keep Velox Window on CPU, without disabling adjacent GPU operators.
   bool windowCpuFallback{false};

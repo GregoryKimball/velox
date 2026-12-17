@@ -92,6 +92,15 @@ TEST(ConfigTest, windowRankKeysOnlyEnabled) {
   EXPECT_FALSE(config.windowRankKeysOnlyEnabled);
 }
 
+TEST(ConfigTest, windowRankFilterEnabled) {
+  CudfConfig config;
+  EXPECT_FALSE(config.windowRankFilterEnabled);
+  config.initialize({{CudfConfig::kCudfWindowRankFilterEnabled, "true"}});
+  EXPECT_TRUE(config.windowRankFilterEnabled);
+  config.initialize({{CudfConfig::kCudfWindowRankFilterEnabled, "false"}});
+  EXPECT_FALSE(config.windowRankFilterEnabled);
+}
+
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},

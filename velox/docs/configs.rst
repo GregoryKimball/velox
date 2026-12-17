@@ -1803,6 +1803,21 @@ Note: These configurations are experimental and subject to change.
        It bounds extra payload copies by output batch rows, not bytes. It
        still needs the original input and global key/sort/rank state in device
        memory, including when one partition contains all rows.
+   * - cudf.window_rank_filter_enabled
+     - bool
+     - false
+     - Requires a positive ``cudf.window_rank_output_batch_rows`` and an
+       eligible bounded RANK window immediately consumed by a GPU filter
+       comparing its rank output to a non-null integer constant (``<=`` or
+       ``<``, including reversed comparisons). The filter stays in the plan.
+       The window keeps ties while pruning per input batch and again after
+       computing global ranks, before gathering the final payload. It uses
+       keys-only ranking for multiple batches. Compound predicates and
+       intervening operators are not recognized; ties can still leave all
+       rows in the candidate set. Each query can override the process default.
+       Counters: ``cudfWindowRankFilterInputRows``,
+       ``cudfWindowRankFilterLocalPrunedRows``, and
+       ``cudfWindowRankFilterGlobalPrunedRows``.
    * - cudf.ucx_pressure_chunk_bytes
      - integer
      - 0
