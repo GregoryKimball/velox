@@ -22,7 +22,6 @@
 #include "velox/exec/Operator.h"
 #include "velox/type/Type.h"
 
-#include <cudf/groupby.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -32,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
@@ -39,8 +39,8 @@ namespace facebook::velox::cudf_velox {
 /// GPU-accelerated Window operator using cuDF.
 ///
 /// Incoming GPU batches are stored in addInput(). When noMoreInput() is called,
-/// batches are concatenated and sorted. getOutput() then evaluates window
-/// functions and returns one output batch.
+/// batches are normally concatenated and sorted. getOutput() then evaluates
+/// window functions and returns one output batch.
 ///
 /// inputsSorted fast path: when WindowNode::inputsSorted() is true, this
 /// operator skips stable_sorted_order and the full-table gather (see
@@ -52,9 +52,9 @@ namespace facebook::velox::cudf_velox {
 /// sortOrders_/nullOrders_). Rank grouping with partition keys also assumes
 /// that partition-key ordering when constructing the groupby grouper.
 ///
-/// Memory: the sorted path peaks at roughly concat output plus gather copy plus
-/// window result columns. Batch-wise / streaming evaluation would require a
-/// larger redesign.
+/// The opt-in bounded RANK path keeps a global permutation and rank column,
+/// but gathers output rows in batches instead of materializing a fully sorted
+/// payload. It still concatenates the input when there are multiple batches.
 ///
 /// Rank-like functions (row_number, rank, dense_rank) use
 /// cudf::groupby::scan with cudf::make_rank_aggregation.
@@ -65,6 +65,9 @@ namespace facebook::velox::cudf_velox {
 /// Full-partition DECIMAL AVG uses unbounded rolling SUM and non-null COUNT.
 class CudfWindow : public CudfOperatorBase {
  public:
+  static constexpr std::string_view kBoundedRankGatherRows{
+      "cudfWindowBoundedRankGatherRows"};
+
   CudfWindow(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
@@ -104,11 +107,17 @@ class CudfWindow : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  cudf::table_view boundedRankInput() const;
+
+  void prepareBoundedRank(rmm::device_async_resource_ref mr);
+
+  RowVectorPtr getBoundedRankOutput();
+
   // Compute row_number/rank/dense_rank via cudf::groupby::scan or cudf::scan.
   void computeRankColumnsBatch(
-      const cudf::table_view& sortedInput,
+      const cudf::table_view& orderKeys,
+      const cudf::table_view& partitionKeys,
       const std::vector<std::pair<size_t, std::string>>& pendingRanks,
-      cudf::groupby::groupby* rankGrouper,
       std::vector<std::unique_ptr<cudf::column>>& windowResultCols,
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr) const;
@@ -165,6 +174,15 @@ class CudfWindow : public CudfOperatorBase {
 
   // Sorted and concatenated input data, prepared in doNoMoreInput().
   std::unique_ptr<cudf::table> sortedData_;
+
+  // Opt-in RANK state. With one input, the source stays in inputBatches_;
+  // otherwise rankInput_ owns the concatenated rows in arrival order.
+  cudf::size_type rankOutputBatchRows_{0};
+  cudf::size_type rankOutputOffset_{0};
+  std::unique_ptr<cudf::table> rankInput_;
+  std::unique_ptr<cudf::column> rankOrder_;
+  std::unique_ptr<cudf::column> rankResult_;
+
   cudf::size_type logicalRowCount_{0};
   cuda::stream_ref stream_{cudaStream_t{cudaStreamDefault}};
   bool streamAcquired_{false};

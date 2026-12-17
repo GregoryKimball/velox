@@ -52,6 +52,19 @@ TEST(ConfigTest, groupbyMemoryControls) {
   }
 }
 
+TEST(ConfigTest, windowRankOutputBatchRows) {
+  CudfConfig config;
+  EXPECT_EQ(config.windowRankOutputBatchRows, 0);
+  config.initialize({{CudfConfig::kCudfWindowRankOutputBatchRows, "65536"}});
+  EXPECT_EQ(config.windowRankOutputBatchRows, 65'536);
+  for (const auto* invalid : {"-1", "2147483648", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize(
+            {{CudfConfig::kCudfWindowRankOutputBatchRows, invalid}}),
+        "cudf.window_rank_output_batch_rows must be a non-negative");
+  }
+}
+
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},

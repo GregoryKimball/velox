@@ -705,6 +705,16 @@ void CudfConfig::initialize(
   if (config.find(kCudfTopNBatchSize) != config.end()) {
     topNBatchSize = folly::to<int32_t>(config[kCudfTopNBatchSize]);
   }
+  if (auto it = config.find(kCudfWindowRankOutputBatchRows);
+      it != config.end()) {
+    const auto rows = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        rows.hasValue() && rows.value() >= 0,
+        "{} must be a non-negative 32-bit integer: {}",
+        kCudfWindowRankOutputBatchRows,
+        it->second);
+    windowRankOutputBatchRows = rows.value();
+  }
   if (config.find(kCudfTimestampUnit) != config.end()) {
     const auto& unit = config[kCudfTimestampUnit];
     if (unit == "s") {

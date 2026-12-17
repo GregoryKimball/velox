@@ -1783,6 +1783,16 @@ Note: These configurations are experimental and subject to change.
      - integer
      - 16
      - Number of threads that copy KvikIO data from the AsyncDataCache to the GPU. The value must be positive. One thread pool serves the whole process. The value is read once, when the first cached GPU read creates the pool.
+   * - cudf.window_rank_output_batch_rows
+     - integer
+     - 0
+     - Positive values cap each GPU output gather by row count for an unsorted
+       window with one ``RANK()``, one partition key and one sort key. Zero
+       disables this path. Each query can override the process default.
+       The path avoids a full sorted payload copy, but still buffers the
+       input, concatenates multiple input batches, and sorts and ranks all
+       keys before emitting output. ``cudfWindowBoundedRankGatherRows`` reports
+       the rows gathered per batch.
    * - cudf.function_engine
      - string
      - presto

@@ -89,6 +89,8 @@ struct CudfConfig {
       "cudf.exchange_compression"};
   /// Query session configs for the cuDF Operators.
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
+  static constexpr const char* kCudfWindowRankOutputBatchRows{
+      "cudf.window_rank_output_batch_rows"};
 
   /// Singleton CudfConfig instance.
   /// Clients must set the configs below before invoking registerCudf().
@@ -255,6 +257,10 @@ struct CudfConfig {
   std::optional<int32_t> batchSizeMaxThreshold;
   // Query config key for the TopN batch size in the cuDF TopN operator.
   int32_t topNBatchSize{5};
+
+  /// Maximum output rows per gather for an unsorted, single RANK() with one
+  /// partition key and one sort key. Zero uses the regular window path.
+  int32_t windowRankOutputBatchRows{0};
 
   /// Timestamp unit for cuDF timestamp types.
   /// Can be configured via kCudfTimestampUnit with string values:
