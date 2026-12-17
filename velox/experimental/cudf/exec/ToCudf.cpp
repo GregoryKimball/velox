@@ -45,6 +45,8 @@
 
 #include <cuda.h>
 
+#include <tuple>
+
 static const std::string kCudfAdapterName = "cuDF";
 
 namespace facebook::velox::cudf_velox {
@@ -661,6 +663,24 @@ void CudfConfig::initialize(
         kMaxFinalGroupbyPartitions,
         it->second);
     finalGroupbyPartitions = count.value();
+  }
+  for (const auto& [key, target, minimum] :
+       {std::tuple{
+            kCudfFinalGroupbySpillBytes, &finalGroupbySpillBytes, int64_t{0}},
+        std::tuple{
+            kCudfFinalGroupbySpillHostLimitBytes,
+            &finalGroupbySpillHostLimitBytes,
+            int64_t{1}}}) {
+    if (auto it = config.find(key); it != config.end()) {
+      const auto bytes = folly::tryTo<int64_t>(it->second);
+      VELOX_USER_CHECK(
+          bytes.hasValue() && bytes.value() >= minimum,
+          "{} must be an integer >= {}: {}",
+          key,
+          minimum,
+          it->second);
+      *target = bytes.value();
+    }
   }
   if (auto it = config.find(kCudfPartialGroupbyPreflushBytes);
       it != config.end()) {

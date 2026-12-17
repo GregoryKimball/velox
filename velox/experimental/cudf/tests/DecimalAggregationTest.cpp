@@ -957,13 +957,16 @@ TEST_F(CudfDecimalTest, streamingDecimalAvgUnequalCounts) {
                   .partialAggregation({"c0"}, {"avg(c1)", "avg(c2)"})
                   .finalAggregation()
                   .planNode();
-  for (int32_t partitions : {1, 8}) {
+  for (const auto [partitions, spillBytes] :
+       {std::pair{1, 0}, std::pair{8, 0}, std::pair{8, 1}}) {
     SCOPED_TRACE(partitions);
+    SCOPED_TRACE(spillBytes);
     auto task = exec::test::AssertQueryBuilder(plan)
                     .maxDrivers(1)
                     .config(CudfFromVelox::kGpuBatchSizeRows, 6)
                     .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
                     .config(CudfConfig::kCudfFinalGroupbyPartitions, partitions)
+                    .config(CudfConfig::kCudfFinalGroupbySpillBytes, spillBytes)
                     .assertResults(expected);
     const auto stats = exec::toPlanStats(task->taskStats());
     const auto& customStats = stats.at(plan->id()).customStats;
@@ -973,6 +976,13 @@ TEST_F(CudfDecimalTest, streamingDecimalAvgUnequalCounts) {
       EXPECT_EQ(
           customStats.at(std::string{kFinalGroupbyPartitionsStat}).sum,
           partitions);
+    }
+    if (spillBytes > 0) {
+      EXPECT_GE(
+          customStats.at(std::string{kFinalGroupbySpilledRunsStat}).sum, 2);
+    } else {
+      EXPECT_EQ(
+          customStats.count(std::string{kFinalGroupbySpilledRunsStat}), 0);
     }
   }
 }

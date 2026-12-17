@@ -1297,6 +1297,109 @@ TEST_F(StreamingGroupbyAggregationTest, partitionedFinalOverridesStreaming) {
   }
 }
 
+TEST_F(AggregationTest, partitionedFinalHostSpill) {
+  using cudf_velox::CudfConfig;
+  const auto first = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, 1, 2, std::nullopt}),
+      makeFlatVector<std::string>({"a", "a", "b", "c"}),
+      makeNullableFlatVector<int64_t>({10, 20, std::nullopt, 100}),
+  });
+  const auto second = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt}),
+      makeFlatVector<std::string>({"a", "b", "d", "c"}),
+      makeNullableFlatVector<int64_t>({60, std::nullopt, 4, 200}),
+  });
+  createDuckDbTable({first, second, first});
+  core::PlanNodeId finalId;
+  const auto plan =
+      PlanBuilder()
+          .values({first, second, first})
+          .partialAggregation(
+              {"c0", "c1"}, {"sum(c2)", "avg(c2)", "count(c2)", "count(*)"})
+          .finalAggregation()
+          .capturePlanNodeId(finalId)
+          .planNode();
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+    builder.maxDrivers(1)
+        .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 4)
+        .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+        .config(CudfConfig::kCudfFinalGroupbyPartitions, 8);
+    if (spill) {
+      // Spill every nonempty partition slice's state. In particular, key
+      // (1, 'a') is present in every batch but has unequal AVG counts.
+      builder.config(CudfConfig::kCudfFinalGroupbySpillBytes, 1);
+    }
+    auto task = builder.assertResults(
+        "SELECT c0, c1, sum(c2), avg(c2), count(c2), count(*) "
+        "FROM tmp GROUP BY 1, 2");
+    EXPECT_GE(
+        toPlanStats(task->taskStats())
+            .at(finalId)
+            .operatorStatsFor("CudfGroupbyFINAL")
+            .inputVectors,
+        3);
+    const auto runs = streamingGroupbyStatSum(
+        task, finalId, cudf_velox::kFinalGroupbySpilledRunsStat);
+    const auto bytes = streamingGroupbyStatSum(
+        task, finalId, cudf_velox::kFinalGroupbySpilledBytesStat);
+    if (spill) {
+      EXPECT_GE(runs, 3);
+      EXPECT_GT(bytes, 0);
+    } else {
+      EXPECT_EQ(runs, 0);
+      EXPECT_EQ(bytes, 0);
+    }
+  }
+}
+
+TEST_F(AggregationTest, partitionedFinalHostSpillEmpty) {
+  using cudf_velox::CudfConfig;
+  const auto input = makeRowVector({makeAllNullFlatVector<int64_t>(4)});
+  const auto plan = PlanBuilder()
+                        .values({input, input})
+                        .aggregation(
+                            {"c0"},
+                            {"count(*)"},
+                            {},
+                            core::AggregationNode::Step::kPartial,
+                            true /* ignoreNullKeys */)
+                        .finalAggregation()
+                        .planNode();
+  AssertQueryBuilder(plan)
+      .maxDrivers(1)
+      .config(CudfConfig::kCudfFinalGroupbyPartitions, 8)
+      .config(CudfConfig::kCudfFinalGroupbySpillBytes, 1)
+      .config(CudfConfig::kCudfFinalGroupbySpillHostLimitBytes, 1)
+      .assertEmptyResults();
+}
+
+TEST_F(AggregationTest, partitionedFinalHostSpillLimit) {
+  using cudf_velox::CudfConfig;
+  const auto input = makeRowVector({makeFlatVector<int64_t>({1, 1})});
+  const auto plan = PlanBuilder()
+                        .values({input, input})
+                        .partialAggregation({"c0"}, {"count(*)"})
+                        .finalAggregation()
+                        .planNode();
+  const auto run = [&](int64_t limit) {
+    AssertQueryBuilder builder(plan);
+    return builder.maxDrivers(1)
+        .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, 2)
+        .config(QueryConfig::kMaxPartialAggregationMemory, 1)
+        .config(CudfConfig::kCudfFinalGroupbyPartitions, 8)
+        .config(CudfConfig::kCudfFinalGroupbySpillBytes, 1)
+        .config(CudfConfig::kCudfFinalGroupbySpillHostLimitBytes, limit)
+        .copyResults(pool());
+  };
+  VELOX_ASSERT_USER_THROW(run(1), "cuDF final groupby spill exceeded its");
+  const auto result = run(1 << 20);
+  ASSERT_EQ(result->size(), 1);
+  ASSERT_EQ(result->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 1);
+  ASSERT_EQ(result->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 4);
+}
+
 TEST_F(AggregationTest, partialPreflushEmitsStateBeforeNextBatch) {
   const auto input = makeRowVector({
       makeFlatVector<int64_t>({1, 2, 2, 3}),

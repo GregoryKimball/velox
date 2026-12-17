@@ -52,6 +52,24 @@ TEST(ConfigTest, groupbyMemoryControls) {
   }
 }
 
+TEST(ConfigTest, finalGroupbyHostSpill) {
+  CudfConfig config;
+  EXPECT_EQ(config.finalGroupbySpillBytes, 0);
+  EXPECT_EQ(config.finalGroupbySpillHostLimitBytes, 1LL << 30);
+  config.initialize(
+      {{CudfConfig::kCudfFinalGroupbySpillBytes, "67108864"},
+       {CudfConfig::kCudfFinalGroupbySpillHostLimitBytes, "536870912"}});
+  EXPECT_EQ(config.finalGroupbySpillBytes, 67'108'864);
+  EXPECT_EQ(config.finalGroupbySpillHostLimitBytes, 536'870'912);
+  VELOX_ASSERT_USER_THROW(
+      config.initialize({{CudfConfig::kCudfFinalGroupbySpillBytes, "-1"}}),
+      "cudf.final_groupby_spill_bytes must be an integer >= 0");
+  VELOX_ASSERT_USER_THROW(
+      config.initialize(
+          {{CudfConfig::kCudfFinalGroupbySpillHostLimitBytes, "0"}}),
+      "cudf.final_groupby_spill_host_limit_bytes must be an integer >= 1");
+}
+
 TEST(ConfigTest, windowRankOutputBatchRows) {
   CudfConfig config;
   EXPECT_EQ(config.windowRankOutputBatchRows, 0);
