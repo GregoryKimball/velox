@@ -796,6 +796,9 @@ void CudfConfig::initialize(
   if (config.find(kCudfTopNBatchSize) != config.end()) {
     topNBatchSize = folly::to<int32_t>(config[kCudfTopNBatchSize]);
   }
+  if (const auto it = config.find(kCudfTopNResortCandidates); it != config.end()) {
+    topNResortCandidates = folly::to<bool>(it->second);
+  }
   if (const auto it = config.find(kCudfTopNTraceNodeId); it != config.end()) {
     topNTraceNodeId = it->second;
   }

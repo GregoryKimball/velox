@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
+#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/merge.hpp>
@@ -53,6 +54,9 @@ CudfTopN::CudfTopN(
               std::numeric_limits<int32_t>::max()))),
       topNNode_(topNNode),
       cudaEvent_(std::make_unique<CudaEvent>(cudaEventDisableTiming)),
+      resortCandidates_(driverCtx->queryConfig().get<bool>(
+          CudfConfig::kCudfTopNResortCandidates,
+          CudfConfig::getInstance().topNResortCandidates)),
       traceEnabled_(
           driverCtx->queryConfig().get<std::string>(
               CudfConfig::kCudfTopNTraceNodeId,
@@ -140,6 +144,19 @@ CudfVectorPtr CudfTopN::mergeTopK(
     inputStreams.push_back(batch->stream());
   }
   cudf::detail::join_streams(inputStreams, stream);
+  if (resortCandidates_ && tableViews.size() > 1) {
+    // Each input already contains at most k rows. Keep the same compaction
+    // schedule, but recompute TopN over their union using the per-batch
+    // comparator instead of relying on the multiway merge.
+    auto candidates = cudf::concatenate(tableViews, stream, tempMrs());
+    streamsWaitForStream(*cudaEvent_, inputStreams, stream);
+    addRuntimeStat(
+        "cudfTopNResortCandidateRows", RuntimeCounter(candidates->num_rows()));
+    auto top = getTopK(candidates->view(), k, stream, mr);
+    const auto size = top->num_rows();
+    return std::make_shared<CudfVector>(
+        topNBatches[0]->pool(), outputType_, size, std::move(top), stream);
+  }
   auto mergedTable = cudf::merge(
       tableViews, sortKeys_, columnOrder_, nullOrder_, stream, withTempMr(mr));
   // Ensure input-stream deallocations don't race with merge stream.

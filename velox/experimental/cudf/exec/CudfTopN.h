@@ -78,6 +78,7 @@ class CudfTopN : public CudfOperatorBase {
   int32_t kBatchSize_{5};
   bool finished_ = false;
   std::unique_ptr<CudaEvent> cudaEvent_;
+  const bool resortCandidates_;
   const bool traceEnabled_;
   vector_size_t traceRowsRemaining_{10'000};
 };

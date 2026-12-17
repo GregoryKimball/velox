@@ -102,6 +102,8 @@ struct CudfConfig {
       "cudf.exchange_compression"};
   /// Query session configs for the cuDF Operators.
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
+  static constexpr const char* kCudfTopNResortCandidates{
+      "cudf.topk_resort_candidates"};
   static constexpr const char* kCudfTopNTraceNodeId{"cudf.topn_trace_node_id"};
   static constexpr const char* kCudfWindowRankOutputBatchRows{
       "cudf.window_rank_output_batch_rows"};
@@ -306,6 +308,9 @@ struct CudfConfig {
   std::optional<int32_t> batchSizeMaxThreshold;
   // Query config key for the TopN batch size in the cuDF TopN operator.
   int32_t topNBatchSize{5};
+
+  /// Sort each bounded TopN candidate set instead of merging sorted batches.
+  bool topNResortCandidates{false};
 
   /// Empty unless tracing the candidates of one TopN plan node.
   std::string topNTraceNodeId;
