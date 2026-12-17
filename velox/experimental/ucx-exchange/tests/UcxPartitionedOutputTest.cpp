@@ -848,6 +848,51 @@ class UcxPartitionedOutputRetryTest
     : public UcxPartitionedOutputTest,
       public testing::WithParamInterface<PressureError> {};
 
+TEST_P(UcxPartitionedOutputRetryTest, retryMergedOutputBeforeEndOfStream) {
+  const cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = makeKeyPartitionedTask(
+      {{CudfConfig::kUcxRetryUnpublishedOutput, "true"},
+       {CudfConfig::kUcxPartitionedOutputBatchRows, "100"}});
+  auto output = makePartitionedOutput(task);
+
+  using common::testutil::TestValue;
+  const bool alreadyEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!alreadyEnabled) {
+      TestValue::disable();
+    }
+  };
+  bool injected = false;
+  SCOPED_TESTVALUE_SET(
+      "UcxPartitionedOutput::flushPendingBeforePublish",
+      std::function<void(vector_size_t*)>([&](const vector_size_t* rows) {
+        EXPECT_EQ(*rows, 6);
+        EXPECT_FALSE(injected);
+        EXPECT_EQ(numBufferedPages(), 0);
+        injected = true;
+        if (GetParam() == PressureError::kCudf) {
+          throw cudf::cuda_error(
+              "test: merged output not yet published", cudaErrorMemoryAllocation);
+        }
+        throw rmm::out_of_memory("test: merged output not yet published");
+      }));
+  feedBatch(output.get(), makeKeyColumn({10, 20, 30}, {}, stream), stream);
+  feedBatch(output.get(), makeKeyColumn({40, 50, 60}, {}, stream), stream);
+  EXPECT_EQ(numBufferedPages(), 0);
+  finishPartitionedOutput(output.get());
+  ASSERT_TRUE(injected);
+
+  std::vector<int32_t> routed;
+  for (int destination = 0; destination < kNumPartitions; ++destination) {
+    for (const auto& packet : drainKeyPackets(destination)) {
+      EXPECT_LE(packet.size(), 3);
+      routed.insert(routed.end(), packet.begin(), packet.end());
+    }
+  }
+  EXPECT_THAT(routed, testing::UnorderedElementsAre(10, 20, 30, 40, 50, 60));
+}
+
 TEST_P(
     UcxPartitionedOutputRetryTest,
     pressureRetryDoesNotPublishOrLoseReplication) {

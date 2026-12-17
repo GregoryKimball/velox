@@ -80,8 +80,7 @@ class UcxPartitionedOutput : public exec::Operator,
 
  private:
   struct OutputPage;
-  // Non-null in pressure mode: stage all payloads of a slice before exposing
-  // any to the output queues. The default path publishes as before.
+  // Stage all retryable payloads before exposing any to the output queues.
   using StagedPages = std::vector<OutputPage>*;
 
   std::shared_ptr<facebook::velox::ucx_exchange::UcxOutputQueueManager>
@@ -206,7 +205,10 @@ class UcxPartitionedOutput : public exec::Operator,
   // Opt-in pressure mode: hold one input and partition only its next slice.
   // The cursor is advanced only after that slice is published.
   const int64_t pressureChunkBytes_;
+  const bool retryUnpublishedOutput_;
   cudf_velox::CudfVectorPtr chunkInput_;
+  // A merged table from flushPending already has the output column order.
+  bool chunkInputRemapped_{false};
   vector_size_t chunkOffset_{0};
   vector_size_t chunkRows_{0};
 

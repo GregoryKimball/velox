@@ -103,6 +103,9 @@ UcxPartitionedOutput::UcxPartitionedOutput(
           eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()),
       pressureChunkBytes_(
           CudfConfig::ucxPressureChunkBytesForQuery(ctx->queryConfig())),
+      retryUnpublishedOutput_(ctx->queryConfig().get<bool>(
+          CudfConfig::kUcxRetryUnpublishedOutput,
+          CudfConfig::getInstance().ucxRetryUnpublishedOutput)),
       compression_(exchangeCompression(ctx->queryConfig())) {
   VELOX_CHECK_NOT_NULL(
       queueManager, "UcxPartitionedOutput requires an output queue manager");
@@ -205,7 +208,7 @@ void UcxPartitionedOutput::flushNextSlice() {
   const auto stream = chunkInput_->stream();
   const auto inputRows = chunkInput_->size();
   const auto inputView = chunkInput_->getTableView();
-  const auto view = remap_.empty()
+  const auto view = chunkInputRemapped_ || remap_.empty()
       ? inputView
       : inputView.select(remap_.begin(), remap_.end());
   auto rows = std::min(chunkRows_, inputRows - chunkOffset_);
@@ -276,6 +279,7 @@ void UcxPartitionedOutput::flushNextSlice() {
   chunkOffset_ += rows;
   if (chunkOffset_ == inputRows) {
     chunkInput_.reset();
+    chunkInputRemapped_ = false;
   }
   checkOutputBlocked();
 }
@@ -311,7 +315,7 @@ void UcxPartitionedOutput::flushPending() {
         "split the payload into smaller pages.",
         totalRows,
         CudfConfig::kUcxPartitionedOutputBatchRows);
-    const auto numRows = static_cast<vector_size_t>(totalRows);
+    auto numRows = static_cast<vector_size_t>(totalRows);
 
     // An empty output layout means there is no GPU data at all, only rows to
     // account for. Nothing below can be asked to concatenate, hash, slice or
@@ -353,24 +357,71 @@ void UcxPartitionedOutput::flushPending() {
       tableView = mergedTable->view();
     }
 
-    // Partition + enqueue (identical to previous addInput logic).
-    if (numPartitions_ > 1) {
-      if (replicateNullsAndAny_) {
-        // Replicating null partition keys presupposes partition keys, and keys
-        // live in the payload, so an empty layout cannot reach here.
-        VELOX_CHECK(
-            hasColumns,
-            "A partitioned output with an empty layout has no partition key to "
-            "replicate nulls for");
-        replicateNullsAndAnyThenPartition(tableView, numRows, stream);
-      } else {
-        partitionAndEnqueue(tableView, numRows, stream);
+    auto route = [&](StagedPages staged) {
+      if (numPartitions_ > 1) {
+        if (replicateNullsAndAny_) {
+          // Replicating null partition keys presupposes partition keys.
+          VELOX_CHECK(
+              hasColumns,
+              "A partitioned output with an empty layout has no partition key "
+              "to replicate nulls for");
+          replicateNullsAndAnyThenPartition(tableView, numRows, stream, staged);
+        } else {
+          partitionAndEnqueue(tableView, numRows, stream, staged);
+        }
+      } else if (numRows > 0) {
+        auto payload = packExchangePayload(
+            tableView, compression_, stream, get_output_mr());
+        if (staged == nullptr) {
+          stream.sync();
+        }
+        emitPage({0, numRows, std::move(payload)}, staged);
       }
-    } else if (numRows > 0) {
-      auto payload =
-          packExchangePayload(tableView, compression_, stream, get_output_mr());
-      stream.sync();
-      emitPage({0, numRows, std::move(payload)});
+    };
+
+    // Retry only a fully prepared input and only before publishing pages.
+    // Keep the existing path for null replication, column-less output, and
+    // any error while concatenating the input or publishing to the queues.
+    if (retryUnpublishedOutput_ && hasColumns && numRows > 1 &&
+        !replicateNullsAndAny_) {
+      std::vector<OutputPage> pages;
+      bool retry = false;
+      try {
+        route(&pages);
+        common::testutil::TestValue::adjust(
+            "UcxPartitionedOutput::flushPendingBeforePublish", &numRows);
+        stream.sync();
+      } catch (const rmm::out_of_memory&) {
+        retry = true;
+      } catch (const cudf::fatal_cuda_error&) {
+        throw;
+      } catch (const cudf::cuda_error& error) {
+        if (error.error_code() != cudaErrorMemoryAllocation) {
+          throw;
+        }
+        retry = true;
+      }
+      if (retry) {
+        pages.clear();
+        chunkInputRemapped_ = mergedTable != nullptr;
+        chunkInput_ = mergedTable
+            ? std::make_shared<CudfVector>(
+                  pool(), outputType_, numRows, std::move(mergedTable), stream)
+            : std::move(pendingInputs_.front());
+        pendingInputs_.clear();
+        pendingRows_ = 0;
+        chunkOffset_ = 0;
+        chunkRows_ = numRows / 2;
+        stats_.wlock()->addRuntimeStat(
+            "ucxPartitionedOutput.unpublishedOutputFallbacks", RuntimeCounter(1));
+        flushNextSlice();
+        return;
+      }
+      for (auto& page : pages) {
+        emitPage(std::move(page));
+      }
+    } else {
+      route(nullptr);
     }
 
     checkOutputBlocked();
@@ -422,6 +473,9 @@ RowVectorPtr UcxPartitionedOutput::getOutput() {
   }
   if (noMoreInput_) {
     flushPending(); // drain any remaining buffered inputs
+    if (chunkInput_) {
+      return nullptr;
+    }
     sharedQueueManager()->noMoreData(this->taskId());
     finished_ = true;
   }

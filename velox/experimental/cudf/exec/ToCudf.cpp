@@ -767,6 +767,10 @@ void CudfConfig::initialize(
         bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
     ucxPressureChunkBytes = bytes;
   }
+  if (const auto it = config.find(kUcxRetryUnpublishedOutput);
+      it != config.end()) {
+    ucxRetryUnpublishedOutput = folly::to<bool>(it->second);
+  }
   if (const auto it = config.find(kUcxReceiveQueueBytes); it != config.end()) {
     const auto bytes = folly::to<int64_t>(it->second);
     VELOX_USER_CHECK_GE(

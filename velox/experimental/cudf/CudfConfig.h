@@ -92,6 +92,8 @@ struct CudfConfig {
       "cudf.partitioned_output_batch_rows"};
   static constexpr const char* kUcxPressureChunkBytes{
       "cudf.ucx_pressure_chunk_bytes"};
+  static constexpr const char* kUcxRetryUnpublishedOutput{
+      "cudf.ucx_retry_unpublished_output"};
   static constexpr const char* kUcxReceiveQueueBytes{
       "cudf.ucx_receive_queue_bytes"};
   static constexpr const char* kUcxDecodeAhead{"cudf.ucx_decode_ahead"};
@@ -196,6 +198,9 @@ struct CudfConfig {
   /// slice large inputs before partitioning and can shrink an unpublished
   /// slice on device OOM. Zero leaves the existing exchange behavior intact.
   int64_t ucxPressureChunkBytes{0};
+
+  /// Retry a failed, unpublished sender flush as smaller slices.
+  bool ucxRetryUnpublishedOutput{false};
 
   /// Soft byte threshold per UCX receive queue for packed GPU buffers.
   /// Zero uses count-only backpressure. In-flight receives are not counted.
