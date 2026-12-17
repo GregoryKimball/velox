@@ -40,6 +40,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <rmm/error.hpp>
 
@@ -245,18 +246,26 @@ void UcxPartitionedOutput::flushNextSlice() {
       stream.sync();
       break;
     } catch (const rmm::out_of_memory&) {
-      // The input stays owned, on the same stream as the failed work and
-      // frees. No queue publication or stats update took place.
-      pages.clear();
-      replicatedAnyRow_ = hadReplicatedAnyRow;
       if (rows == 1) {
         throw;
       }
-      rows /= 2;
-      chunkRows_ = rows;
-      stats_.wlock()->addRuntimeStat(
-          "ucxPartitionedOutput.allocationRetries", RuntimeCounter(1));
+    } catch (const cudf::fatal_cuda_error&) {
+      throw;
+    } catch (const cudf::cuda_error& error) {
+      // CUB's batched copy in cuDF string gathers reports temporary-buffer
+      // exhaustion as a CUDA status instead of an RMM exception.
+      if (error.error_code() != cudaErrorMemoryAllocation || rows == 1) {
+        throw;
+      }
     }
+    // The input stays owned, on the same stream as the failed work and
+    // frees. No queue publication or stats update took place.
+    pages.clear();
+    replicatedAnyRow_ = hadReplicatedAnyRow;
+    rows /= 2;
+    chunkRows_ = rows;
+    stats_.wlock()->addRuntimeStat(
+        "ucxPartitionedOutput.allocationRetries", RuntimeCounter(1));
   }
 
   // Publication is not a retry boundary: a subset of these pages may

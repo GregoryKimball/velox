@@ -20,6 +20,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -841,7 +842,15 @@ TEST_F(UcxPartitionedOutputTest, pressureSlicesRespectBackpressureAndEos) {
 }
 
 #ifndef NDEBUG
-TEST_F(UcxPartitionedOutputTest, pressureRetryDoesNotPublishOrLoseReplication) {
+enum class PressureError { kRmm, kCudf };
+
+class UcxPartitionedOutputRetryTest
+    : public UcxPartitionedOutputTest,
+      public testing::WithParamInterface<PressureError> {};
+
+TEST_P(
+    UcxPartitionedOutputRetryTest,
+    pressureRetryDoesNotPublishOrLoseReplication) {
   const cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
   auto task = createPartitionedOutputTask(
       taskId_,
@@ -877,6 +886,10 @@ TEST_F(UcxPartitionedOutputTest, pressureRetryDoesNotPublishOrLoseReplication) {
         if (!injected && *rows == kNumRows) {
           injected = true;
           EXPECT_EQ(numBufferedPages(), 0);
+          if (GetParam() == PressureError::kCudf) {
+            throw cudf::cuda_error(
+                "test: after staging all pages", cudaErrorMemoryAllocation);
+          }
           throw rmm::out_of_memory("test: after staging all pages");
         }
       }));
@@ -907,6 +920,11 @@ TEST_F(UcxPartitionedOutputTest, pressureRetryDoesNotPublishOrLoseReplication) {
           kNullSentinel,
           kNullSentinel));
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    AllocationErrors,
+    UcxPartitionedOutputRetryTest,
+    testing::Values(PressureError::kRmm, PressureError::kCudf));
 #endif
 
 } // namespace
