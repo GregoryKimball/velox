@@ -14,15 +14,19 @@
  * limitations under the License.
  */
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/PlanNode.h"
 #include "velox/core/QueryConfig.h"
+#include "velox/core/QueryCtx.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/Window.h"
@@ -37,8 +41,13 @@
 #include "velox/type/Type.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
+#include <cudf/contiguous_split.hpp>
+
+#include <rmm/cuda_stream.hpp>
+
 #include <fmt/format.h>
 #include <folly/String.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -131,16 +140,15 @@ class CudfWindowTest : public testing::Test,
     EXPECT_TRUE(hasCpuWindow);
   }
 
-  std::optional<RuntimeMetric> boundedRankGatherStats(
+  std::optional<RuntimeMetric> windowRuntimeStat(
       const TaskPtr& task,
+      std::string_view name,
       uint64_t expectedInputs = 1) {
-    const auto name =
-        std::string(cudf_velox::CudfWindow::kBoundedRankGatherRows);
     for (const auto& pipeline : task->taskStats().pipelineStats) {
       for (const auto& op : pipeline.operatorStats) {
         if (op.operatorType == "CudfWindow") {
           EXPECT_EQ(op.inputVectors, expectedInputs);
-          const auto it = op.runtimeStats.find(name);
+          const auto it = op.runtimeStats.find(std::string(name));
           if (it != op.runtimeStats.end()) {
             return it->second;
           }
@@ -242,6 +250,7 @@ TEST_F(CudfWindowTest, rankPartitionOrder) {
 }
 
 TEST_F(CudfWindowTest, boundedRankPreservesSortedOrder) {
+  using cudf_velox::CudfWindow;
   const auto data = makeRowVector(
       {"category", "sales", "detail"},
       {
@@ -300,9 +309,15 @@ TEST_F(CudfWindowTest, boundedRankPreservesSortedOrder) {
     const auto expected = makeRowVector(
         {"category", "sales", "detail", "r"}, std::move(expectedColumns));
 
-    for (const bool multiBatch : {false, true}) {
-      SCOPED_TRACE(
-          fmt::format("nullsFirst={}, multiBatch={}", nullsFirst, multiBatch));
+    for (const auto& [multiBatch, keysOnly] :
+         {std::pair{false, true},
+          std::pair{true, false},
+          std::pair{true, true}}) {
+      SCOPED_TRACE(fmt::format(
+          "nullsFirst={}, multiBatch={}, keysOnly={}",
+          nullsFirst,
+          multiBatch,
+          keysOnly));
       const auto plan =
           PlanBuilder()
               .values(
@@ -313,23 +328,34 @@ TEST_F(CudfWindowTest, boundedRankPreservesSortedOrder) {
                   nullsFirst ? "FIRST" : "LAST")})
               .planNode();
       TaskPtr task;
-      auto actual =
-          AssertQueryBuilder(plan)
-              // Keep the upstream conversion from coalescing the test inputs.
-              .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
-              .config(
-                  cudf_velox::CudfConfig::kCudfWindowRankOutputBatchRows,
-                  std::to_string(kBatchRows))
-              .copyResults(pool(), task);
+      auto query = AssertQueryBuilder(plan);
+      // Keep the upstream conversion from coalescing the test inputs.
+      query.config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+          .config(
+              cudf_velox::CudfConfig::kCudfWindowRankOutputBatchRows,
+              std::to_string(kBatchRows));
+      if (keysOnly) {
+        query.config(
+            cudf_velox::CudfConfig::kCudfWindowRankKeysOnlyEnabled, "true");
+      }
+      auto actual = query.copyResults(pool(), task);
       // No ORDER BY above the window: compare exact row order, including the
       // relative order of peers and rank gaps across output batch boundaries.
       velox::test::assertEqualVectors(expected, actual);
-      const auto gather = boundedRankGatherStats(task, multiBatch ? 4 : 1);
+      const auto expectedInputs = multiBatch ? 4 : 1;
+      const auto gather = windowRuntimeStat(
+          task, CudfWindow::kBoundedRankGatherRows, expectedInputs);
       ASSERT_TRUE(gather.has_value());
       EXPECT_EQ(gather->count, 4);
       EXPECT_EQ(gather->min, 2);
       EXPECT_EQ(gather->max, kBatchRows);
       EXPECT_EQ(gather->sum, data->size());
+      const auto keys = windowRuntimeStat(
+          task, CudfWindow::kKeysOnlyRankRows, expectedInputs);
+      EXPECT_EQ(keys.has_value(), keysOnly && multiBatch);
+      if (keys) {
+        EXPECT_EQ(keys->sum, data->size());
+      }
     }
   }
 }
@@ -339,15 +365,16 @@ TEST_F(CudfWindowTest, boundedRankKeepsDefaultAndIneligiblePaths) {
       {"p", "v"},
       {makeFlatVector<int32_t>({1, 1, 1}),
        makeFlatVector<int64_t>({30, 20, 10})});
+  const auto batches = split(data, 2);
   const std::string rank = "rank() over (partition by p order by v desc) as r";
 
   for (const auto& [plan, rows] :
        std::vector<std::pair<core::PlanNodePtr, std::string>>{
-           {PlanBuilder().values({data}).window({rank}).planNode(), "0"},
-           {PlanBuilder().values({data}).streamingWindow({rank}).planNode(),
+           {PlanBuilder().values(batches).window({rank}).planNode(), "0"},
+           {PlanBuilder().values(batches).streamingWindow({rank}).planNode(),
             "1"},
            {PlanBuilder()
-                .values({data})
+                .values(batches)
                 .window(
                     {rank,
                      "dense_rank() over (partition by p order by v desc) as d"})
@@ -357,13 +384,21 @@ TEST_F(CudfWindowTest, boundedRankKeepsDefaultAndIneligiblePaths) {
     TaskPtr task;
     auto result =
         AssertQueryBuilder(plan)
+            .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "1")
+            .config(
+                cudf_velox::CudfConfig::kCudfWindowRankKeysOnlyEnabled, "true")
             .config(
                 cudf_velox::CudfConfig::kCudfWindowRankOutputBatchRows, rows)
             .copyResults(pool(), task);
     EXPECT_EQ(result->size(), data->size());
     velox::test::assertEqualVectors(
         makeFlatVector<int64_t>({1, 2, 3}), result->childAt(2));
-    EXPECT_FALSE(boundedRankGatherStats(task).has_value());
+    EXPECT_FALSE(windowRuntimeStat(
+                     task, cudf_velox::CudfWindow::kBoundedRankGatherRows, 2)
+                     .has_value());
+    EXPECT_FALSE(
+        windowRuntimeStat(task, cudf_velox::CudfWindow::kKeysOnlyRankRows, 2)
+            .has_value());
   }
 }
 
@@ -397,6 +432,93 @@ TEST_F(CudfWindowTest, rankWithCpuWindowOverride) {
   }
   EXPECT_TRUE(hasCpuWindow);
   EXPECT_TRUE(hasGpuFilter);
+}
+
+TEST_F(CudfWindowTest, keysOnlyRankHotPartitionWithPackedSources) {
+  using namespace facebook::velox::cudf_velox;
+  const auto makeInput = [&](std::vector<int64_t> sales,
+                             std::vector<std::string> payload) {
+    return makeRowVector(
+        {"p", "sales", "detail"},
+        {makeConstant(StringView("hot"), sales.size()),
+         makeFlatVector(sales),
+         makeFlatVector(payload)});
+  };
+  const std::vector<RowVectorPtr> batches{
+      makeInput({4, 2, 2}, {"a", "b", "c"}),
+      makeInput({4, 1, 2}, {"d", "e", "f"}),
+      makeInput({4}, {"g"})};
+  const auto plan =
+      PlanBuilder()
+          .values(batches)
+          .window({"rank() over (partition by p order by sales desc) as r"})
+          .planNode();
+  auto executor = std::make_unique<folly::CPUThreadPoolExecutor>(1);
+  core::PlanFragment fragment;
+  fragment.planNode = plan;
+  auto task = Task::create(
+      "keys-only-rank-packed",
+      std::move(fragment),
+      0,
+      core::QueryCtx::create(
+          executor.get(),
+          core::QueryConfig{
+              {{CudfConfig::kCudfWindowRankKeysOnlyEnabled, "true"},
+               {CudfConfig::kCudfWindowRankOutputBatchRows, "2"}}}),
+      Task::ExecutionMode::kParallel);
+  DriverCtx driverCtx(task, 0, 0, 0, 0);
+  rmm::cuda_stream producers[3];
+  CudfWindow window(
+      0, &driverCtx, std::dynamic_pointer_cast<const core::WindowNode>(plan));
+  std::vector<std::weak_ptr<CudfVector>> owners;
+  for (size_t i = 0; i < batches.size(); ++i) {
+    const auto stream = cuda::stream_ref{producers[i].value()};
+    const auto& batch = batches[i];
+    const auto table =
+        with_arrow::toCudfTable(batch, pool(), stream, get_output_mr());
+    auto packed = cudf::contiguous_split(table->view(), {}, stream, tempMrs());
+    ASSERT_EQ(packed.size(), 1);
+    auto gpu = std::make_shared<CudfVector>(
+        pool(),
+        batch->type(),
+        batch->size(),
+        std::make_unique<cudf::packed_table>(std::move(packed[0])),
+        stream);
+    owners.emplace_back(gpu);
+    window.addInput(std::move(gpu));
+  }
+  window.noMoreInput();
+  for (const auto& owner : owners) {
+    EXPECT_FALSE(owner.expired());
+  }
+
+  const auto sorted =
+      makeInput({4, 4, 4, 2, 2, 2, 1}, {"a", "d", "g", "b", "c", "f", "e"});
+  auto columns = sorted->children();
+  columns.push_back(makeFlatVector<int64_t>({1, 1, 1, 4, 4, 4, 7}));
+  const auto expected =
+      makeRowVector({"p", "sales", "detail", "r"}, std::move(columns));
+  for (int i = 0; i < 4; ++i) {
+    auto output = std::dynamic_pointer_cast<CudfVector>(window.getOutput());
+    ASSERT_NE(output, nullptr);
+    const auto rows = i < 3 ? 2 : 1;
+    ASSERT_EQ(output->size(), rows);
+    auto actual = with_arrow::toVeloxColumn(
+        output->getTableView(),
+        pool(),
+        plan->outputType(),
+        output->stream(),
+        get_output_mr());
+    velox::test::assertEqualVectors(expected->slice(i * 2, rows), actual);
+    // The one-row source is no longer needed after tile two, but each of the
+    // other sources still owns rows until tile three or four, respectively.
+    EXPECT_EQ(owners[2].expired(), i >= 1);
+    EXPECT_EQ(owners[0].expired(), i >= 2);
+    EXPECT_EQ(owners[1].expired(), i >= 3);
+  }
+  EXPECT_TRUE(window.isFinished());
+  EXPECT_EQ(window.getOutput(), nullptr);
+  window.close();
 }
 
 TEST_F(CudfWindowTest, denseRankPartitionOrder) {

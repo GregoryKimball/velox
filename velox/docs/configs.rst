@@ -1789,10 +1789,20 @@ Note: These configurations are experimental and subject to change.
      - Positive values cap each GPU output gather by row count for an unsorted
        window with one ``RANK()``, one partition key and one sort key. Zero
        disables this path. Each query can override the process default.
-       The path avoids a full sorted payload copy, but still buffers the
-       input, concatenates multiple input batches, and sorts and ranks all
-       keys before emitting output. ``cudfWindowBoundedRankGatherRows`` reports
-       the rows gathered per batch.
+       The path avoids a full sorted payload copy, but still buffers the input
+       and sorts and ranks all keys before emitting output.
+       ``cudfWindowBoundedRankGatherRows`` reports the rows gathered per batch.
+   * - cudf.window_rank_keys_only_enabled
+     - bool
+     - false
+     - Requires a positive ``cudf.window_rank_output_batch_rows``. For eligible
+       windows with multiple input batches, concatenate and sort only the two
+       rank keys, then gather each output batch from the original GPU batches
+       in stable sorted order. Each query can override the process default.
+       ``cudfWindowKeysOnlyRankRows`` reports rows prepared by this path.
+       It bounds extra payload copies by output batch rows, not bytes. It
+       still needs the original input and global key/sort/rank state in device
+       memory, including when one partition contains all rows.
    * - cudf.ucx_pressure_chunk_bytes
      - integer
      - 0

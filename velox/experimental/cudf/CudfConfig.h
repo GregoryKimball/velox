@@ -97,6 +97,8 @@ struct CudfConfig {
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
   static constexpr const char* kCudfWindowRankOutputBatchRows{
       "cudf.window_rank_output_batch_rows"};
+  static constexpr const char* kCudfWindowRankKeysOnlyEnabled{
+      "cudf.window_rank_keys_only_enabled"};
   static constexpr const char* kCudfWindowCpuFallback{
       "cudf.window_cpu_fallback"};
 
@@ -278,6 +280,10 @@ struct CudfConfig {
   /// Maximum output rows per gather for an unsorted, single RANK() with one
   /// partition key and one sort key. Zero uses the regular window path.
   int32_t windowRankOutputBatchRows{0};
+
+  /// For eligible bounded RANK windows with multiple input batches, sort
+  /// only the keys and gather payload directly from the original batches.
+  bool windowRankKeysOnlyEnabled{false};
 
   /// Keep Velox Window on CPU, without disabling adjacent GPU operators.
   bool windowCpuFallback{false};

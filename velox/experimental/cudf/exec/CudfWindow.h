@@ -54,7 +54,8 @@ namespace facebook::velox::cudf_velox {
 ///
 /// The opt-in bounded RANK path keeps a global permutation and rank column,
 /// but gathers output rows in batches instead of materializing a fully sorted
-/// payload. It still concatenates the input when there are multiple batches.
+/// payload. Its keys-only variant retains the original input batches rather
+/// than concatenating the full payload, and routes each output tile to them.
 ///
 /// Rank-like functions (row_number, rank, dense_rank) use
 /// cudf::groupby::scan with cudf::make_rank_aggregation.
@@ -67,6 +68,8 @@ class CudfWindow : public CudfOperatorBase {
  public:
   static constexpr std::string_view kBoundedRankGatherRows{
       "cudfWindowBoundedRankGatherRows"};
+  static constexpr std::string_view kKeysOnlyRankRows{
+      "cudfWindowKeysOnlyRankRows"};
 
   CudfWindow(
       int32_t operatorId,
@@ -109,7 +112,19 @@ class CudfWindow : public CudfOperatorBase {
  private:
   cudf::table_view boundedRankInput() const;
 
-  void prepareBoundedRank(rmm::device_async_resource_ref mr);
+  std::unique_ptr<cudf::table> sortBoundedRankKeys(
+      const cudf::table_view& keys,
+      rmm::device_async_resource_ref mr);
+
+  void prepareKeysOnlyRank(rmm::device_async_resource_ref mr);
+
+  void computeBoundedRank(
+      const cudf::table_view& sortedKeys,
+      rmm::device_async_resource_ref mr);
+
+  std::unique_ptr<cudf::table> gatherKeysOnlyRankPayload(
+      const cudf::column_view& indices,
+      rmm::device_async_resource_ref mr);
 
   RowVectorPtr getBoundedRankOutput();
 
@@ -175,13 +190,18 @@ class CudfWindow : public CudfOperatorBase {
   // Sorted and concatenated input data, prepared in doNoMoreInput().
   std::unique_ptr<cudf::table> sortedData_;
 
-  // Opt-in RANK state. With one input, the source stays in inputBatches_;
-  // otherwise rankInput_ owns the concatenated rows in arrival order.
+  // Opt-in RANK state. With one input or keys-only ranking, the sources stay
+  // in inputBatches_; otherwise rankInput_ owns the concatenated rows.
   cudf::size_type rankOutputBatchRows_{0};
   cudf::size_type rankOutputOffset_{0};
+  bool rankKeysOnlyEnabled_{false};
   std::unique_ptr<cudf::table> rankInput_;
   std::unique_ptr<cudf::column> rankOrder_;
   std::unique_ptr<cudf::column> rankResult_;
+  // Non-null only for the multi-input keys-only path. The device column holds
+  // the exclusive prefix sum of input batch sizes, including 0 and total rows.
+  std::unique_ptr<cudf::column> rankInputOffsets_;
+  std::vector<cudf::size_type> rankInputRowsRemaining_;
 
   cudf::size_type logicalRowCount_{0};
   cuda::stream_ref stream_{cudaStream_t{cudaStreamDefault}};

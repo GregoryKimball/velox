@@ -743,7 +743,11 @@ void CudfConfig::initialize(
         it->second);
     windowRankOutputBatchRows = rows.value();
   }
-  if (auto it = config.find(kCudfWindowCpuFallback); it != config.end()) {
+  if (const auto it = config.find(kCudfWindowRankKeysOnlyEnabled);
+      it != config.end()) {
+    windowRankKeysOnlyEnabled = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kCudfWindowCpuFallback); it != config.end()) {
     windowCpuFallback = folly::to<bool>(it->second);
   }
   if (config.find(kCudfTimestampUnit) != config.end()) {
