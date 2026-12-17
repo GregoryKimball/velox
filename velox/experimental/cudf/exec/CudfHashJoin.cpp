@@ -552,14 +552,25 @@ CudfHashJoinProbe::CudfHashJoinProbe(
     boundedOutputBytes_ = query.get<int64_t>(
         CudfConfig::kCudfJoinOutputBatchBytes, defaults.joinOutputBatchBytes);
     VELOX_USER_CHECK_GE(
-        boundedOutputBytes_, 0, CudfConfig::kCudfJoinOutputBatchBytes);
+        boundedOutputBytes_,
+        0,
+        "{} must be non-negative",
+        CudfConfig::kCudfJoinOutputBatchBytes);
     if (boundedOutputBytes_ > 0) {
       const auto batchRows = query.get<int32_t>(
           CudfConfig::kCudfJoinOutputBatchRows, defaults.joinOutputBatchRows);
       const auto pairBudget = query.get<int32_t>(
           CudfConfig::kCudfJoinMaxPairsPerBatch, defaults.joinMaxPairsPerBatch);
-      VELOX_USER_CHECK_GT(batchRows, 0, CudfConfig::kCudfJoinOutputBatchRows);
-      VELOX_USER_CHECK_GT(pairBudget, 0, CudfConfig::kCudfJoinMaxPairsPerBatch);
+      VELOX_USER_CHECK_GT(
+          batchRows,
+          0,
+          "{} must be positive",
+          CudfConfig::kCudfJoinOutputBatchRows);
+      VELOX_USER_CHECK_GT(
+          pairBudget,
+          0,
+          "{} must be positive",
+          CudfConfig::kCudfJoinMaxPairsPerBatch);
       boundedOutputRows_ = std::min(batchRows, kMaxGatherRows);
       boundedIndexPairs_ = std::min(pairBudget, kMaxGatherRows);
     }
