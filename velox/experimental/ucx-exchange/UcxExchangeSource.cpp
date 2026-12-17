@@ -19,6 +19,7 @@
 #include <cudf/contiguous_split.hpp>
 #include <folly/String.h>
 #include <folly/Uri.h>
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
@@ -42,6 +43,8 @@ receiverStateNames() {
           {UcxExchangeSource::ReceiverState::ReadyToReceive, "ReadyToReceive"},
           {UcxExchangeSource::ReceiverState::WaitingForMetadata,
            "WaitingForMetadata"},
+          {UcxExchangeSource::ReceiverState::WaitingForReceiveCapacity,
+           "WaitingForReceiveCapacity"},
           {UcxExchangeSource::ReceiverState::WaitingForData, "WaitingForData"},
           {UcxExchangeSource::ReceiverState::WaitingForIntraNodeData,
            "WaitingForIntraNodeData"},
@@ -148,7 +151,15 @@ void UcxExchangeSource::process() {
       // This creates natural backpressure: the server's tagSend for data
       // will block at rendezvous until we post a matching tagRecv. For
       // intra-node: the server's publish future won't resolve until we poll.
-      {
+      if (isIntraNodeTransfer_ && queue_->hasReceiveBudget()) {
+        const bool wasWaiting = waitingForCapacity_;
+        if (!queue_->reserveReceive(*this, std::nullopt, waitingForCapacity_)) {
+          break;
+        }
+        if (wasWaiting) {
+          queue_->notifyReceiveWaiter();
+        }
+      } else {
         std::lock_guard<std::mutex> l(queue_->mutex());
         if (backpressureActive_) {
           break;
@@ -182,6 +193,28 @@ void UcxExchangeSource::process() {
     case ReceiverState::WaitingForMetadata:
       // Waiting for metadata is handled by an upcall from UCXX. Nothing to do
       break;
+    case ReceiverState::WaitingForReceiveCapacity: {
+      const auto bytes = pendingData_->metadata.dataSizeBytes;
+      const bool wasWaiting = waitingForCapacity_;
+      if (!queue_->reserveReceive(*this, bytes, waitingForCapacity_)) {
+        break;
+      }
+      auto ptr = std::move(pendingData_);
+      if (bytes != 0) {
+        ptr->reservation = queue_;
+      }
+      try {
+        if (wasWaiting) {
+          queue_->notifyReceiveWaiter();
+        }
+        common::testutil::TestValue::adjust(
+            "UcxExchangeSource::receiveReservedData", this);
+        receiveData(ptr, ReceiverState::WaitingForReceiveCapacity);
+      } catch (const std::exception& e) {
+        failReceive(e.what());
+      }
+      break;
+    }
     case ReceiverState::WaitingForData:
       // Waiting for data is handled by an upcall from UCXX. Nothing to do.
       break;
@@ -203,6 +236,12 @@ void UcxExchangeSource::cleanUp() {
     VLOG(3) << toString()
             << " In UcxExchangeSource::cleanUp state == " << value;
   }
+
+  if (waitingForCapacity_) {
+    waitingForCapacity_ = false;
+    queue_->cancelReceiveWait(*this);
+  }
+  pendingData_.reset();
 
   // Cancel any outstanding request. With weak_ptr callbacks, the callback
   // will safely no-op if we're destroyed before it completes.
@@ -321,12 +360,29 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::getSelfPtr() {
   return ptr;
 }
 
-void UcxExchangeSource::enqueue(PackedTableWithStreamPtr data) {
+UcxExchangeSource::DataAndMetadata::~DataAndMetadata() {
+  if (reservation) {
+    dataBuf.reset();
+    reservation->releaseReceive(metadata.dataSizeBytes);
+  }
+}
+
+void UcxExchangeSource::enqueue(
+    PackedTableWithStreamPtr data,
+    DataAndMetadata* received) {
   std::vector<velox::ContinuePromise> queuePromises;
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
 
+    if (data && queue_->hasReceiveBudget() &&
+        (closed_.load(std::memory_order_acquire) || queue_->isInError())) {
+      return;
+    }
     queue_->enqueueLocked(std::move(data), queuePromises);
+    if (received && received->reservation) {
+      queue_->releaseReceiveLocked(received->metadata.dataSizeBytes);
+      received->reservation.reset();
+    }
   }
   // wake up consumers of the UcxExchangeQueue
   for (auto& promise : queuePromises) {
@@ -437,6 +493,26 @@ void UcxExchangeSource::onHandshake(
   }
 }
 
+template <auto callback>
+auto UcxExchangeSource::makeReceiveCallback() {
+  return [weak = weak_from_this(), sequence = sequenceNumber_](
+             ucs_status_t status, std::shared_ptr<void> arg) {
+    if (auto self = weak.lock()) {
+      if (!self->queue_->hasReceiveBudget()) {
+        (self.get()->*callback)(status, arg);
+      } else if (self->sequenceNumber_ == sequence) {
+        // A replay from an older transfer must not touch the current
+        // reservation, even if the receiver is in the same state again.
+        try {
+          (self.get()->*callback)(status, arg);
+        } catch (const std::exception& e) {
+          self->failReceive(e.what());
+        }
+      }
+    }
+  };
+}
+
 void UcxExchangeSource::getMetadata() {
   // Use kMaxMetaBufSize to support tables with many columns.
   // The sender allocates exact size needed; receiver pre-allocates max.
@@ -447,8 +523,6 @@ void UcxExchangeSource::getMetadata() {
           << " waiting for metadata for chunk: " << sequenceNumber_
           << " using tag: " << std::hex << metadataTag << std::dec;
 
-  // Use weak_ptr to prevent use-after-free if close() is called during callback
-  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
   if (request_) {
     completedRequests_.push_back(std::move(request_));
   }
@@ -459,11 +533,7 @@ void UcxExchangeSource::getMetadata() {
                      ucxx::Tag{metadataTag},
                      ucxx::TagMaskFull)
                  .callbackFunction(
-                     [weak](ucs_status_t status, std::shared_ptr<void> arg) {
-                       if (auto self = weak.lock()) {
-                         self->onMetadata(status, arg);
-                       }
-                     })
+                     makeReceiveCallback<&UcxExchangeSource::onMetadata>())
                  .callbackData(metadataReq)
                  .build();
 }
@@ -524,65 +594,72 @@ void UcxExchangeSource::onMetadata(
       return;
     }
 
-    // REMOTE EXCHANGE PATH: Allocate buffer and receive via UCXX
-    // Get a stream from the global stream pool
-    auto stream =
-        facebook::velox::cudf_velox::cudfGlobalStreamPool().get_stream();
-    // Store the stream in the DataAndMetadata struct so it can be used later
-    // in onData() when creating the PackedTableWithStream.
-    ptr->stream = stream;
-    try {
-      ptr->dataBuf = std::make_unique<rmm::device_buffer>(
-          ptr->metadata.dataSizeBytes,
-          stream,
-          cudf::get_current_device_resource_ref());
-    } catch (const rmm::bad_alloc& e) {
-      VLOG(0) << toString() << " *** RMM  failed to allocate: " << e.what();
-      queue_->setError("Failed to alloc GPU memory"); // Let the operator know
-                                                      // via the queue
-      deliverEndMarker();
-      setState(ReceiverState::Done);
-      communicator_->addToWorkQueue(getSelfPtr());
-      return;
+    if (queue_->hasReceiveBudget()) {
+      VELOX_CHECK_GE(ptr->metadata.dataSizeBytes, 0, "Invalid UCX payload size");
+      if (setStateIf(
+              ReceiverState::WaitingForMetadata,
+              ReceiverState::WaitingForReceiveCapacity)) {
+        pendingData_ = std::move(ptr);
+        communicator_->addToWorkQueue(getSelfPtr());
+      }
+    } else {
+      receiveData(ptr, ReceiverState::WaitingForMetadata);
     }
-
-    // sync after allocating.
-    stream.sync();
-
-    VLOG(3) << toString() << " Allocated " << ptr->metadata.dataSizeBytes
-            << " bytes of device memory";
-
-    // Initiate the transfer of the actual data from GPU-2-GPU
-    uint64_t dataTag = getDataTag(partitionKeyHash_, sequenceNumber_);
-    VLOG(3) << toString() << " waiting for data for chunk: " << sequenceNumber_
-            << " using tag: " << std::hex << dataTag << std::dec;
-
-    if (!setStateIf(
-            ReceiverState::WaitingForMetadata, ReceiverState::WaitingForData)) {
-      VLOG(1) << toString() << " onMetadata Invalid previous state ";
-      return;
-    }
-    // Use weak_ptr to prevent use-after-free if close() is called during
-    // callback
-    std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
-    if (request_) {
-      completedRequests_.push_back(std::move(request_));
-    }
-    request_ = endpointRef_->endpoint_
-                   ->tagRecvBuilder(
-                       ptr->dataBuf->data(),
-                       ptr->metadata.dataSizeBytes,
-                       ucxx::Tag{dataTag},
-                       ucxx::TagMaskFull)
-                   .callbackFunction(
-                       [weak](ucs_status_t status, std::shared_ptr<void> arg) {
-                         if (auto self = weak.lock()) {
-                           self->onData(status, arg);
-                         }
-                       })
-                   .callbackData(ptr)
-                   .build();
   }
+}
+
+void UcxExchangeSource::failReceive(std::string_view error) {
+  queue_->setError(error);
+  deliverEndMarker();
+  setState(ReceiverState::Done);
+  communicator_->addToWorkQueue(getSelfPtr());
+}
+
+void UcxExchangeSource::receiveData(
+    const std::shared_ptr<DataAndMetadata>& ptr,
+    ReceiverState previousState) {
+  if (queue_->hasReceiveBudget() && closed_.load(std::memory_order_acquire)) {
+    return;
+  }
+  auto stream =
+      facebook::velox::cudf_velox::cudfGlobalStreamPool().get_stream();
+  ptr->stream = stream;
+  try {
+    ptr->dataBuf = std::make_unique<rmm::device_buffer>(
+        ptr->metadata.dataSizeBytes,
+        stream,
+        cudf::get_current_device_resource_ref());
+  } catch (const rmm::bad_alloc& e) {
+    VLOG(0) << toString() << " *** RMM  failed to allocate: " << e.what();
+    failReceive("Failed to alloc GPU memory");
+    return;
+  }
+
+  // Ensure allocation is visible before UCXX accesses the buffer.
+  stream.sync();
+  VLOG(3) << toString() << " Allocated " << ptr->metadata.dataSizeBytes
+          << " bytes of device memory";
+
+  const auto dataTag = getDataTag(partitionKeyHash_, sequenceNumber_);
+  VLOG(3) << toString() << " waiting for data for chunk: " << sequenceNumber_
+          << " using tag: " << std::hex << dataTag << std::dec;
+
+  if (!setStateIf(previousState, ReceiverState::WaitingForData)) {
+    return;
+  }
+  if (request_) {
+    completedRequests_.push_back(std::move(request_));
+  }
+  request_ = endpointRef_->endpoint_
+                 ->tagRecvBuilder(
+                     ptr->dataBuf->data(),
+                     ptr->metadata.dataSizeBytes,
+                     ucxx::Tag{dataTag},
+                     ucxx::TagMaskFull)
+                 .callbackFunction(
+                     makeReceiveCallback<&UcxExchangeSource::onData>())
+                 .callbackData(ptr)
+                 .build();
 }
 
 void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
@@ -633,7 +710,7 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
         ptr->stream,
         ptr->metadata.numRows);
 
-    enqueue(std::move(data));
+    enqueue(std::move(data), ptr.get());
     setStateIf(ReceiverState::WaitingForData, ReceiverState::ReadyToReceive);
   }
   communicator_->addToWorkQueue(getSelfPtr());
