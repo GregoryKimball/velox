@@ -114,9 +114,12 @@ void CudfTopN::traceRows(const CudfVector& vector, bool input) {
   if (input) {
     traceRowsRemaining_ -= limit;
   }
-  const auto trace = folly::dynamic::object("task", taskId())(
-      "node", topNNode_->id())("input", input)(
-      "truncated", limit != vector.size())("rows", std::move(rows));
+  folly::dynamic trace = folly::dynamic::object;
+  trace["task"] = taskId();
+  trace["node"] = topNNode_->id();
+  trace["input"] = input;
+  trace["truncated"] = limit != vector.size();
+  trace["rows"] = std::move(rows);
   LOG(INFO) << "CUDF_TOPN_TRACE " << folly::toJson(trace);
 }
 
