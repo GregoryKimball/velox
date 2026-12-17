@@ -1001,6 +1001,71 @@ TEST_F(UcxExchangeFocusedTest, compressedExchangeRoundTrip) {
   }
 }
 
+TEST_F(UcxExchangeFocusedTest, pressureModeDoesNotDecodeAheadOrWaitForRelease) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousChunkBytes = config.ucxPressureChunkBytes;
+  const auto previousCompression = config.exchangeCompression;
+  SCOPE_EXIT {
+    config.ucxPressureChunkBytes = previousChunkBytes;
+    config.exchangeCompression = previousCompression;
+  };
+
+  config.exchangeCompression = "none";
+#if __has_include(<cudf/fused_for.hpp>)
+  config.exchangeCompression = "fused-for";
+#endif
+  const auto compression = parseExchangeCompression(config.exchangeCompression);
+  const auto rowType = UcxTestData::kTestRowType;
+  const auto stream = cudf::get_default_stream();
+  constexpr vector_size_t kRows = 1'024;
+
+  for (bool pressureMode : {false, true}) {
+    SCOPED_TRACE(pressureMode);
+    config.ucxPressureChunkBytes = pressureMode ? 64L * 1024 * 1024 : 0;
+    core::PlanNodeId exchangeNodeId;
+    auto sinkTask = createExchangeTask(
+        getUniqueTaskPrefix() + "pressure", rowType, 0, exchangeNodeId);
+    auto client = std::make_shared<UcxExchangeClient>(sinkTask->taskId(), 0, 1);
+    const auto queue = client->queue();
+    auto table = makeTable(kRows, rowType, stream);
+    {
+      std::lock_guard<std::mutex> lock(queue->mutex());
+      queue->addSourceLocked();
+      std::vector<ContinuePromise> promises;
+      for (int i = 0; i < 2; ++i) {
+        auto packed = packExchangePayload(
+            table->view(), compression, stream, cudf_velox::get_output_mr());
+        queue->enqueueLocked(
+            std::make_unique<PackedTableWithStream>(
+                std::move(packed.packed), stream, kRows),
+            promises);
+      }
+      queue->enqueueLocked(nullptr, promises);
+      ASSERT_TRUE(promises.empty());
+    }
+    stream.sync();
+    client->noMoreRemoteTasks();
+    sinkTask->noMoreSplits(exchangeNodeId);
+    DriverCtx driverCtx(sinkTask, 0, 0, kUngroupedGroupId, 0);
+    UcxExchange exchange(
+        0, &driverCtx, sinkTask->planFragment().planNode, client);
+    ContinueFuture future;
+
+    ASSERT_EQ(exchange.isBlocked(&future), BlockingReason::kNotBlocked);
+    const auto first = exchange.getOutput();
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->size(), kRows);
+    EXPECT_EQ(queue->size(), pressureMode ? 1 : 0);
+
+    ASSERT_EQ(exchange.isBlocked(&future), BlockingReason::kNotBlocked);
+    const auto second = exchange.getOutput();
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->size(), kRows);
+    ASSERT_EQ(exchange.isBlocked(&future), BlockingReason::kNotBlocked);
+    EXPECT_TRUE(exchange.isFinished()); // Both output allocations still live.
+  }
+}
+
 // UcxExchange restores received data on its driver thread, so data it cannot
 // restore fails the query instead of the worker process.
 TEST_F(UcxExchangeFocusedTest, restoreErrorFailsQuery) {

@@ -36,6 +36,7 @@
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
 
@@ -545,6 +546,15 @@ CudfConfig& CudfConfig::getInstance() {
   return instance;
 }
 
+int64_t CudfConfig::ucxPressureChunkBytesForQuery(
+    const core::QueryConfig& config) {
+  const auto bytes = config.get<int64_t>(
+      kUcxPressureChunkBytes, getInstance().ucxPressureChunkBytes);
+  VELOX_USER_CHECK_GE(
+      bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
+  return bytes;
+}
+
 void CudfConfig::initialize(
     std::unordered_map<std::string, std::string>&& config) {
   if (config.find(kCudfEnabled) != config.end()) {
@@ -684,6 +694,12 @@ void CudfConfig::initialize(
   if (config.find(kUcxPartitionedOutputBatchRows) != config.end()) {
     partitionedOutputBatchRows =
         folly::to<int64_t>(config[kUcxPartitionedOutputBatchRows]);
+  }
+  if (const auto it = config.find(kUcxPressureChunkBytes); it != config.end()) {
+    const auto bytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(
+        bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
+    ucxPressureChunkBytes = bytes;
   }
   if (config.find(kCudfKvikioCacheCopyThreads) != config.end()) {
     const auto threads =

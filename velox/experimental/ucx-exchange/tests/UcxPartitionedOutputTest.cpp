@@ -24,15 +24,18 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
 #include <algorithm>
 #include <cuda/stream>
 #include <memory>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/OutputTransportRegistry.h"
+#include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
@@ -782,6 +785,129 @@ TEST_F(UcxPartitionedOutputTest, replicatesArbitraryRowOncePerOperator) {
           /*null keys to every destination*/ kNumPartitions * numNullRows +
           /*second batch routed*/ (kNumRows - numNullRows));
 }
+
+TEST_F(UcxPartitionedOutputTest, pressureSlicesRespectBackpressureAndEos) {
+  const cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = createPartitionedOutputTask(
+      taskId_,
+      pool_,
+      UcxTestData::kTestRowType,
+      kNumPartitions,
+      /*partitionKeys=*/{},
+      /*kMaxOutputBufferSize=*/1,
+      {{CudfConfig::kUcxPressureChunkBytes, "1"}},
+      /*replicateNullsAndAny=*/false,
+      std::make_shared<exec::RoundRobinPartitionFunctionSpec>());
+  queueManager_->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      kNumPartitions,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+  auto output = makePartitionedOutput(task);
+  feedBatch(
+      output.get(), makeKeyColumn({1, 2, 3, 4, 5, 6}, {}, stream), stream);
+  output->noMoreInput();
+
+  // One queued slice fills the test buffer. The next slice cannot be
+  // published until the existing backpressure future is fulfilled.
+  for (int32_t key = 1; key <= 6; ++key) {
+    EXPECT_FALSE(output->isFinished());
+    EXPECT_EQ(output->needsInput(), key == 6);
+    EXPECT_EQ(numBufferedPages(), 1);
+    ContinueFuture future;
+    ASSERT_EQ(
+        output->isBlocked(&future), exec::BlockingReason::kWaitForConsumer);
+    ASSERT_FALSE(future.isReady());
+    auto page = std::make_shared<std::shared_ptr<cudf::packed_columns>>();
+    queueManager_->getData(
+        taskId_,
+        (key - 1) / 2,
+        [page](auto data, auto numRows, auto /*remainingBytes*/) {
+          EXPECT_EQ(numRows, 1);
+          *page = std::move(data);
+        });
+    ASSERT_NE(*page, nullptr);
+    ASSERT_TRUE(future.isReady());
+    EXPECT_THAT(
+        getColVector<int32_t>(cudf::unpack(**page).column(0), 1, stream),
+        testing::ElementsAre(key));
+    output->getOutput();
+  }
+  ASSERT_TRUE(output->isFinished());
+  for (int destination = 0; destination < kNumPartitions; ++destination) {
+    EXPECT_TRUE(drainKeyPackets(destination).empty());
+  }
+}
+
+#ifndef NDEBUG
+TEST_F(UcxPartitionedOutputTest, pressureRetryDoesNotPublishOrLoseReplication) {
+  const cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto task = createPartitionedOutputTask(
+      taskId_,
+      pool_,
+      UcxTestData::kTestRowType,
+      kNumPartitions,
+      {"c0"},
+      FOUR_GBYTES,
+      {{CudfConfig::kUcxPressureChunkBytes, "1048576"}},
+      /*replicateNullsAndAny=*/true);
+  queueManager_->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      kNumPartitions,
+      /*numDrivers=*/1,
+      /*transportOptions=*/"");
+  auto output = makePartitionedOutput(task);
+  auto key = makeKeyColumn(
+      {10, 20, kNullSentinel, 30, kNullSentinel, 40}, {2, 4}, stream);
+
+  using common::testutil::TestValue;
+  const bool alreadyEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!alreadyEnabled) {
+      TestValue::disable();
+    }
+  };
+  bool injected = false;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxPartitionedOutput::flushNextSlice",
+      std::function<void(vector_size_t*)>([&](const vector_size_t* rows) {
+        if (!injected && *rows == kNumRows) {
+          injected = true;
+          EXPECT_EQ(numBufferedPages(), 0);
+          throw rmm::out_of_memory("test: after staging all pages");
+        }
+      }));
+  feedBatch(output.get(), std::move(key), stream);
+  finishPartitionedOutput(output.get());
+  ASSERT_TRUE(injected);
+
+  std::vector<int32_t> routed;
+  for (int destination = 0; destination < kNumPartitions; ++destination) {
+    for (const auto& packet : drainKeyPackets(destination)) {
+      EXPECT_LE(packet.size(), kNumRows / 2);
+      routed.insert(routed.end(), packet.begin(), packet.end());
+    }
+  }
+  EXPECT_THAT(
+      routed,
+      testing::UnorderedElementsAre(
+          10,
+          10,
+          10,
+          20,
+          30,
+          40,
+          kNullSentinel,
+          kNullSentinel,
+          kNullSentinel,
+          kNullSentinel,
+          kNullSentinel,
+          kNullSentinel));
+}
+#endif
 
 } // namespace
 } // namespace facebook::velox::ucx_exchange

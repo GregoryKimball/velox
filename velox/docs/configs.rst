@@ -1793,6 +1793,10 @@ Note: These configurations are experimental and subject to change.
        input, concatenates multiple input batches, and sorts and ranks all
        keys before emitting output. ``cudfWindowBoundedRankGatherRows`` reports
        the rows gathered per batch.
+   * - cudf.ucx_pressure_chunk_bytes
+     - integer
+     - 0
+     - Opt-in UCX GPU memory pressure mode. A positive value is the estimated input bytes per slice, not a hard device-memory or wire-size limit. The sender partitions one input at a time without concatenating batches and halves an unpublished slice on device OOM, down to one row. The receiver decodes only the current page. A query can override the worker default. This setting does not change the exchange compression format or apply to non-UCX operators.
    * - cudf.function_engine
      - string
      - presto

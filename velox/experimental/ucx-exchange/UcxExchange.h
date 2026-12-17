@@ -102,6 +102,8 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
   // Exchange compression mode of the query, which restores received data.
   const ExchangeCompression compression_;
 
+  const bool decodeAhead_;
+
   // True if this operator takes splits from the Task, records split and
   // exchange client stats, and reports the splits finished. When running with
   // multiple drivers, this is done by the exchange running on driver 0.

@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/common/Casts.h"
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 
@@ -49,6 +50,9 @@ UcxExchange::UcxExchange(
       preferredOutputBatchBytes_{
           driverCtx->queryConfig().preferredOutputBatchBytes()},
       compression_{exchangeCompression(driverCtx->queryConfig())},
+      decodeAhead_{
+          CudfConfig::ucxPressureChunkBytesForQuery(driverCtx->queryConfig()) ==
+          0},
       processSplits_{driverCtx->driverId == 0},
       pipelineId_{driverCtx->pipelineId},
       driverId_{driverCtx->driverId},
@@ -197,7 +201,10 @@ RowVectorPtr UcxExchange::getOutputFromPackedTable() {
   // its own stream before handing this one on. Do not wait for one. An end of
   // stream is left for isBlocked() to see again, which reports the splits
   // finished.
-  if (!atEnd_) {
+  // Pressure mode restores only the page being returned. It never gates
+  // progress on the lifetime of vectors already handed to downstream
+  // operators: those operators may retain every input until EOS.
+  if (decodeAhead_ && !atEnd_) {
     bool atEnd{false};
     if (auto nextData = exchangeClient_->next(driverId_, &atEnd, nullptr)) {
       next_ = restore(std::move(nextData));

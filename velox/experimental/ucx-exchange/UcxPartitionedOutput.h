@@ -63,10 +63,10 @@ class UcxPartitionedOutput : public exec::Operator,
   /// a non-blocked state, otherwise blocked.
   RowVectorPtr getOutput() override;
 
-  /// always true but the caller will check isBlocked before adding input, hence
-  /// the blocked state does not accumulate input.
+  /// The caller checks isBlocked before adding input. Pressure mode also
+  /// declines input while a slice of the previous input remains.
   bool needsInput() const override {
-    return true;
+    return !chunkInput_;
   }
 
   // Returns kWaitForConsumer when output queues are full.
@@ -76,7 +76,14 @@ class UcxPartitionedOutput : public exec::Operator,
   // drained ?
   bool isFinished() override;
 
+  void close() override;
+
  private:
+  struct OutputPage;
+  // Non-null in pressure mode: stage all payloads of a slice before exposing
+  // any to the output queues. The default path publishes as before.
+  using StagedPages = std::vector<OutputPage>*;
+
   std::shared_ptr<facebook::velox::ucx_exchange::UcxOutputQueueManager>
   sharedQueueManager();
 
@@ -87,12 +94,18 @@ class UcxPartitionedOutput : public exec::Operator,
 
   // Partitions the cudf table view using the partition keys and a hash
   // function using the given stream.
-  void hashPartition(cudf::table_view tableView, cuda::stream_ref stream);
+  void hashPartition(
+      cudf::table_view tableView,
+      cuda::stream_ref stream,
+      StagedPages staged);
 
   // Splits the cudf table view into equal sizes. This is used when
   // RoundRobin partitioning is requested but round robin on a
   // row-by-row basis is not meaningful for UCX exchange.
-  void equalPartition(cudf::table_view tableView, cuda::stream_ref stream);
+  void equalPartition(
+      cudf::table_view tableView,
+      cuda::stream_ref stream,
+      StagedPages staged);
 
   // Splits the table along the given offsets and enqueues each offset
   // to the corresponding partition, i.e. first split to the partition 0,
@@ -100,7 +113,8 @@ class UcxPartitionedOutput : public exec::Operator,
   void splitAndEnqueue(
       cudf::table_view tableView,
       std::vector<cudf::size_type> offsets,
-      cuda::stream_ref stream);
+      cuda::stream_ref stream,
+      StagedPages staged = nullptr);
 
   // Routes the table to destinations by partition, hashing on the partition
   // keys when they are known and splitting into equal sizes otherwise.
@@ -109,7 +123,8 @@ class UcxPartitionedOutput : public exec::Operator,
   void partitionAndEnqueue(
       cudf::table_view tableView,
       vector_size_t numRows,
-      cuda::stream_ref stream);
+      cuda::stream_ref stream,
+      StagedPages staged = nullptr);
 
   // Splits a column-less payload across the destinations by row count alone.
   // There is no GPU data to move and no partition key to hash, so each
@@ -126,7 +141,8 @@ class UcxPartitionedOutput : public exec::Operator,
   void replicateNullsAndAnyThenPartition(
       cudf::table_view tableView,
       vector_size_t numRows,
-      cuda::stream_ref stream);
+      cuda::stream_ref stream,
+      StagedPages staged = nullptr);
 
   // Packs the table separately for each destination and enqueues one private
   // copy per destination. A shared packed_columns cannot be used: the
@@ -134,13 +150,15 @@ class UcxPartitionedOutput : public exec::Operator,
   // data for every other destination.
   void packAndEnqueueToAllDestinations(
       cudf::table_view tableView,
-      cuda::stream_ref stream);
+      cuda::stream_ref stream,
+      StagedPages staged);
 
-  // Packs one table for transfer using the compression mode selected for this
-  // query and records its compression statistics.
-  std::unique_ptr<cudf::packed_columns> packForExchange(
-      cudf::table_view tableView,
-      cuda::stream_ref stream);
+  void emitPage(OutputPage page, StagedPages staged = nullptr);
+
+  // Materializes and publishes one slice, then checks output backpressure.
+  void flushNextSlice();
+
+  void checkOutputBlocked();
 
   // Records the uncompressed and transmitted bytes of a payload when this
   // operator compresses its output.
@@ -184,6 +202,13 @@ class UcxPartitionedOutput : public exec::Operator,
   const int64_t targetRowsPerChunk_;
   // Flush every batch regardless of targetRowsPerChunk_; see the constructor.
   const bool eagerFlush_;
+
+  // Opt-in pressure mode: hold one input and partition only its next slice.
+  // The cursor is advanced only after that slice is published.
+  const int64_t pressureChunkBytes_;
+  cudf_velox::CudfVectorPtr chunkInput_;
+  vector_size_t chunkOffset_{0};
+  vector_size_t chunkRows_{0};
 
   // Compression mode selected for this query's exchange output.
   const ExchangeCompression compression_;

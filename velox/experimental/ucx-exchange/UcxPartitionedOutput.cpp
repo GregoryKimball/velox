@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/PlanNode.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
@@ -40,6 +41,7 @@
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <rmm/error.hpp>
 
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 
@@ -65,6 +67,12 @@ static void getRemapping(
     remap.push_back(lookup.at(key));
   }
 }
+
+struct UcxPartitionedOutput::OutputPage {
+  int destination;
+  vector_size_t numRows;
+  PackedExchangePayload payload;
+};
 
 UcxPartitionedOutput::UcxPartitionedOutput(
     int32_t operatorId,
@@ -92,6 +100,8 @@ UcxPartitionedOutput::UcxPartitionedOutput(
           CudfConfig::getInstance().partitionedOutputBatchRows)),
       eagerFlush_(
           eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()),
+      pressureChunkBytes_(
+          CudfConfig::ucxPressureChunkBytesForQuery(ctx->queryConfig())),
       compression_(exchangeCompression(ctx->queryConfig())) {
   VELOX_CHECK_NOT_NULL(
       queueManager, "UcxPartitionedOutput requires an output queue manager");
@@ -135,13 +145,14 @@ void UcxPartitionedOutput::recordCompressionStats(
           RuntimeCounter::Unit::kBytes));
 }
 
-std::unique_ptr<cudf::packed_columns> UcxPartitionedOutput::packForExchange(
-    cudf::table_view tableView,
-    cuda::stream_ref stream) {
-  auto payload =
-      packExchangePayload(tableView, compression_, stream, get_output_mr());
-  recordCompressionStats(payload);
-  return std::move(payload.packed);
+void UcxPartitionedOutput::emitPage(OutputPage page, StagedPages staged) {
+  if (staged != nullptr) {
+    staged->push_back(std::move(page));
+    return;
+  }
+  recordCompressionStats(page.payload);
+  sharedQueueManager()->enqueue(
+      taskId(), page.destination, std::move(page.payload.packed), page.numRows);
 }
 
 void UcxPartitionedOutput::addInput(RowVectorPtr input) {
@@ -153,11 +164,29 @@ void UcxPartitionedOutput::addInput(RowVectorPtr input) {
   VELOX_CHECK(
       !future_.valid() || future_.hasValue(),
       "addInput with outstanding future!");
+  VELOX_CHECK(!chunkInput_, "addInput while an exchange slice is pending");
 
   // Record stats per-input (before buffering).
+  const auto inputBytes = input->estimateFlatSize();
   {
     auto lockedStats = stats_.wlock();
-    lockedStats->addOutputVector(input->estimateFlatSize(), input->size());
+    lockedStats->addOutputVector(inputBytes, input->size());
+  }
+
+  if (pressureChunkBytes_ > 0 && outputType_->size() > 0) {
+    const auto rows = cudfVector->size();
+    if (rows > 0) {
+      // Average bytes per row rounded up. This is an estimate, not an
+      // allocation limit (e.g. adjacent strings may be much larger).
+      const auto bytesPerRow =
+          std::max<uint64_t>(1, inputBytes / rows + (inputBytes % rows != 0));
+      chunkRows_ =
+          std::clamp<uint64_t>(pressureChunkBytes_ / bytesPerRow, 1, rows);
+      chunkOffset_ = 0;
+      chunkInput_ = std::move(cudfVector);
+      flushNextSlice();
+    }
+    return;
   }
 
   // CudfVector::size(), not the table view: a table with no columns derives
@@ -169,6 +198,77 @@ void UcxPartitionedOutput::addInput(RowVectorPtr input) {
       pendingRows_ >= targetRowsPerChunk_) {
     flushPending();
   }
+}
+
+void UcxPartitionedOutput::flushNextSlice() {
+  const auto stream = chunkInput_->stream();
+  const auto inputRows = chunkInput_->size();
+  const auto inputView = chunkInput_->getTableView();
+  const auto view = remap_.empty()
+      ? inputView
+      : inputView.select(remap_.begin(), remap_.end());
+  auto rows = std::min(chunkRows_, inputRows - chunkOffset_);
+  const auto hadReplicatedAnyRow = replicatedAnyRow_;
+  std::vector<OutputPage> pages;
+  for (;;) {
+    try {
+      const auto table = rows == inputRows
+          ? view
+          : cudf::slice(view, {chunkOffset_, chunkOffset_ + rows}, stream)[0];
+      if (numPartitions_ == 1) {
+        pages.push_back(
+            {0,
+             rows,
+             packExchangePayload(
+                 table, compression_, stream, get_output_mr())});
+      } else if (replicateNullsAndAny_) {
+        replicateNullsAndAnyThenPartition(table, rows, stream, &pages);
+      } else if (partitionKeyIndices_.empty() && spec_ != "gather") {
+        // Intersect this slice with the original input's equal partition
+        // boundaries; splitting each slice independently would send all
+        // single-row retries to the last destination.
+        const auto destinations = static_cast<int64_t>(numPartitions_);
+        std::vector<cudf::size_type> offsets;
+        offsets.reserve(destinations - 1);
+        for (int64_t i = 1; i < destinations; ++i) {
+          const auto boundary = inputRows * i / destinations;
+          offsets.push_back(
+              std::clamp<int64_t>(boundary - chunkOffset_, 0, rows));
+        }
+        splitAndEnqueue(table, std::move(offsets), stream, &pages);
+      } else {
+        partitionAndEnqueue(table, rows, stream, &pages);
+      }
+      common::testutil::TestValue::adjust(
+          "facebook::velox::ucx_exchange::UcxPartitionedOutput::flushNextSlice",
+          &rows);
+      stream.sync();
+      break;
+    } catch (const rmm::out_of_memory&) {
+      // The input stays owned, on the same stream as the failed work and
+      // frees. No queue publication or stats update took place.
+      pages.clear();
+      replicatedAnyRow_ = hadReplicatedAnyRow;
+      if (rows == 1) {
+        throw;
+      }
+      rows /= 2;
+      chunkRows_ = rows;
+      stats_.wlock()->addRuntimeStat(
+          "ucxPartitionedOutput.allocationRetries", RuntimeCounter(1));
+    }
+  }
+
+  // Publication is not a retry boundary: a subset of these pages may
+  // already be visible if enqueue throws. Such errors fail the task.
+  for (auto& page : pages) {
+    emitPage(std::move(page));
+  }
+  chunkOffset_ += rows;
+  if (chunkOffset_ == inputRows) {
+    chunkInput_.reset();
+  }
+  checkOutputBlocked();
 }
 
 void UcxPartitionedOutput::flushPending() {
@@ -245,7 +345,6 @@ void UcxPartitionedOutput::flushPending() {
     }
 
     // Partition + enqueue (identical to previous addInput logic).
-    auto queueManager = sharedQueueManager();
     if (numPartitions_ > 1) {
       if (replicateNullsAndAny_) {
         // Replicating null partition keys presupposes partition keys, and keys
@@ -259,20 +358,13 @@ void UcxPartitionedOutput::flushPending() {
         partitionAndEnqueue(tableView, numRows, stream);
       }
     } else if (numRows > 0) {
-      auto packedColsPtr = packForExchange(tableView, stream);
+      auto payload =
+          packExchangePayload(tableView, compression_, stream, get_output_mr());
       stream.sync();
-      queueManager->enqueue(
-          this->taskId(), 0, std::move(packedColsPtr), numRows);
+      emitPage({0, numRows, std::move(payload)});
     }
 
-    // Check backpressure after enqueue.
-    auto blocked = queueManager->checkBlocked(this->taskId(), &future_);
-    if (blocked) {
-      VLOG(3) << "@" << taskId() << "#" << pipelineId_ << "/" << driverId_
-              << " is blocked, can no longer write to output!";
-    }
-    blockingReason_ = blocked ? exec::BlockingReason::kWaitForConsumer
-                              : exec::BlockingReason::kNotBlocked;
+    checkOutputBlocked();
 
     pendingInputs_.clear();
     pendingRows_ = 0;
@@ -290,6 +382,14 @@ void UcxPartitionedOutput::flushPending() {
   }
 }
 
+void UcxPartitionedOutput::checkOutputBlocked() {
+  if (sharedQueueManager()->checkBlocked(taskId(), &future_)) {
+    VLOG(3) << "@" << taskId() << "#" << pipelineId_ << "/" << driverId_
+            << " is blocked, can no longer write to output!";
+    blockingReason_ = exec::BlockingReason::kWaitForConsumer;
+  }
+}
+
 exec::BlockingReason UcxPartitionedOutput::isBlocked(ContinueFuture* future) {
   if (blockingReason_ != exec::BlockingReason::kNotBlocked) {
     *future = std::move(future_);
@@ -304,6 +404,13 @@ RowVectorPtr UcxPartitionedOutput::getOutput() {
   if (finished_) {
     return nullptr;
   }
+  if (chunkInput_) {
+    if (blockingReason_ == exec::BlockingReason::kNotBlocked) {
+      flushNextSlice();
+    }
+    // Even with noMoreInput_, EOS must follow the last successful slice.
+    return nullptr;
+  }
   if (noMoreInput_) {
     flushPending(); // drain any remaining buffered inputs
     sharedQueueManager()->noMoreData(this->taskId());
@@ -314,6 +421,11 @@ RowVectorPtr UcxPartitionedOutput::getOutput() {
 
 bool UcxPartitionedOutput::isFinished() {
   return finished_;
+}
+
+void UcxPartitionedOutput::close() {
+  chunkInput_.reset();
+  Operator::close();
 }
 
 std::shared_ptr<facebook::velox::ucx_exchange::UcxOutputQueueManager>
@@ -379,7 +491,8 @@ void UcxPartitionedOutput::initPartitionKeys(
 void UcxPartitionedOutput::partitionAndEnqueue(
     cudf::table_view tableView,
     vector_size_t numRows,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    StagedPages staged) {
   if (tableView.num_columns() == 0) {
     // No columns means no partition key to hash on -- initPartitionKeys()
     // resolves keys through the output row type, so a HASH spec over an empty
@@ -389,9 +502,9 @@ void UcxPartitionedOutput::partitionAndEnqueue(
     return;
   }
   if (partitionKeyIndices_.size() > 0 || spec_ == "gather") {
-    hashPartition(tableView, stream);
+    hashPartition(tableView, stream, staged);
   } else {
-    equalPartition(tableView, stream);
+    equalPartition(tableView, stream, staged);
   }
 }
 
@@ -422,34 +535,31 @@ void UcxPartitionedOutput::equalPartitionRowCountOnly(
 
   // One private packed copy per destination: the intra-node transfer path moves
   // the members out of a packed_columns, which would corrupt a shared one.
-  std::vector<std::unique_ptr<cudf::packed_columns>> perDestination(
-      numPartitions_);
+  std::vector<OutputPage> perDestination;
+  perDestination.reserve(numPartitions_);
   for (size_t destination = 0; destination < numPartitions_; ++destination) {
     if (rowsPerDestination[destination] == 0) {
       continue;
     }
-    perDestination[destination] = packForExchange(tableView, stream);
+    perDestination.push_back(
+        {static_cast<int>(destination),
+         rowsPerDestination[destination],
+         packExchangePayload(
+             tableView, compression_, stream, get_output_mr())});
   }
   // UCX is not stream aware, so the packs must be complete before enqueueing.
   stream.sync();
 
-  auto queueManager = sharedQueueManager();
-  for (size_t destination = 0; destination < numPartitions_; ++destination) {
-    if (perDestination[destination] == nullptr) {
-      continue;
-    }
-    queueManager->enqueue(
-        this->taskId(),
-        static_cast<int>(destination),
-        std::move(perDestination[destination]),
-        rowsPerDestination[destination]);
+  for (auto& page : perDestination) {
+    emitPage(std::move(page));
   }
 }
 
 void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
     cudf::table_view tableView,
     vector_size_t numRows,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    StagedPages staged) {
   // This path only runs for a payload with partition keys, so the table can
   // report its own rows and the two counts must agree.
   VELOX_CHECK_EQ(tableView.num_rows(), numRows);
@@ -469,7 +579,7 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
 
   // Nothing to replicate, so route exactly as an operator without the flag.
   if (!anyKeyHasNulls && !needsArbitraryRow) {
-    partitionAndEnqueue(tableView, numRows, stream);
+    partitionAndEnqueue(tableView, numRows, stream, staged);
     return;
   }
 
@@ -481,10 +591,10 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
     // equals numRows, because this path always has partition key columns.
     const auto slices =
         cudf::slice(tableView, {0, 1, 1, tableView.num_rows()}, stream);
-    packAndEnqueueToAllDestinations(slices[0], stream);
+    packAndEnqueueToAllDestinations(slices[0], stream, staged);
     replicatedAnyRow_ = true;
     if (slices[1].num_rows() > 0) {
-      partitionAndEnqueue(slices[1], slices[1].num_rows(), stream);
+      partitionAndEnqueue(slices[1], slices[1].num_rows(), stream, staged);
     }
     return;
   }
@@ -533,20 +643,22 @@ void UcxPartitionedOutput::replicateNullsAndAnyThenPartition(
   const auto routedRows = cudf::apply_deletion_mask(
       tableView, replicateMask->view(), stream, withTempMr(mr));
 
-  packAndEnqueueToAllDestinations(replicatedRows->view(), stream);
+  packAndEnqueueToAllDestinations(replicatedRows->view(), stream, staged);
   replicatedAnyRow_ = true;
 
   // Removing the replicated rows before hashing leaves every remaining row on
   // the destination it would have had otherwise, so co-partitioned joins that
   // rely on this partitioning still line up.
   if (routedRows->num_rows() > 0) {
-    partitionAndEnqueue(routedRows->view(), routedRows->num_rows(), stream);
+    partitionAndEnqueue(
+        routedRows->view(), routedRows->num_rows(), stream, staged);
   }
 }
 
 void UcxPartitionedOutput::packAndEnqueueToAllDestinations(
     cudf::table_view tableView,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    StagedPages staged) {
   // Only reached for a payload with partition keys, so num_rows() is the real
   // count here. A column-less payload goes through equalPartitionRowCountOnly.
   VELOX_CHECK_GT(tableView.num_columns(), 0);
@@ -554,27 +666,29 @@ void UcxPartitionedOutput::packAndEnqueueToAllDestinations(
     return;
   }
 
-  std::vector<std::unique_ptr<cudf::packed_columns>> perDestination;
-  perDestination.reserve(numPartitions_);
+  std::vector<OutputPage> localPages;
+  auto& pages = staged == nullptr ? localPages : *staged;
+  pages.reserve(pages.size() + numPartitions_);
   for (size_t destination = 0; destination < numPartitions_; ++destination) {
-    perDestination.push_back(packForExchange(tableView, stream));
+    pages.push_back(
+        {static_cast<int>(destination),
+         tableView.num_rows(),
+         packExchangePayload(
+             tableView, compression_, stream, get_output_mr())});
   }
-  // UCX is not stream aware, so the packs must be complete before enqueueing.
-  stream.sync();
-
-  auto queueManager = sharedQueueManager();
-  for (size_t destination = 0; destination < numPartitions_; ++destination) {
-    queueManager->enqueue(
-        this->taskId(),
-        static_cast<int>(destination),
-        std::move(perDestination[destination]),
-        tableView.num_rows());
+  if (staged == nullptr) {
+    // UCX is not stream aware: only publish finished device data.
+    stream.sync();
+    for (auto& page : pages) {
+      emitPage(std::move(page));
+    }
   }
 }
 
 void UcxPartitionedOutput::hashPartition(
     cudf::table_view tableView,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    StagedPages staged) {
   VLOG(3) << "@" << taskId() << "#" << pipelineId_ << "/" << driverId_
           << " Hashing and partitioning into " << numPartitions_ << " chunks";
 
@@ -600,12 +714,14 @@ void UcxPartitionedOutput::hashPartition(
   partitionOffsets.erase(partitionOffsets.begin());
   partitionOffsets.pop_back();
 
-  splitAndEnqueue(partitionedTable->view(), partitionOffsets, stream);
+  splitAndEnqueue(
+      partitionedTable->view(), std::move(partitionOffsets), stream, staged);
 }
 
 void UcxPartitionedOutput::equalPartition(
     cudf::table_view tableView,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    StagedPages staged) {
   VLOG(3) << "@" << taskId() << "#" << pipelineId_ << "/" << driverId_
           << " Splitting into " << numPartitions_ << " chunks";
   std::vector<cudf::size_type> offsets;
@@ -614,13 +730,14 @@ void UcxPartitionedOutput::equalPartition(
     cudf::size_type idx = size * i / numPartitions_;
     offsets.push_back(idx);
   }
-  splitAndEnqueue(tableView, offsets, stream);
+  splitAndEnqueue(tableView, std::move(offsets), stream, staged);
 }
 
 void UcxPartitionedOutput::splitAndEnqueue(
     cudf::table_view tableView,
     std::vector<cudf::size_type> offsets,
-    cuda::stream_ref stream) {
+    cuda::stream_ref stream,
+    StagedPages staged) {
   // cudf::contiguous_split returns no partitions at all for a column-less
   // table, which the loop below would index out of bounds. Such payloads are
   // routed to equalPartitionRowCountOnly instead and never arrive here.
@@ -634,10 +751,11 @@ void UcxPartitionedOutput::splitAndEnqueue(
   // Synchronize before enqueueing. UCXX/UCX is not stream-aware and could
   // otherwise transfer a payload before the split or compression kernels have
   // finished writing it.
-  stream.sync();
+  if (staged == nullptr) {
+    stream.sync();
+  }
   VELOX_CHECK_EQ(partitions.size(), numPartitions_);
 
-  auto queueManager = sharedQueueManager();
   cudf::size_type rowStart = 0;
   for (size_t destination = 0; destination < numPartitions_; ++destination) {
     const auto rowEnd = destination < offsets.size() ? offsets[destination]
@@ -649,13 +767,11 @@ void UcxPartitionedOutput::splitAndEnqueue(
       continue;
     }
 
-    auto& payload = partitions[destination];
-    recordCompressionStats(payload);
-    queueManager->enqueue(
-        this->taskId(),
-        static_cast<int>(destination),
-        std::move(payload.packed),
-        static_cast<vector_size_t>(numRows));
+    emitPage(
+        {static_cast<int>(destination),
+         static_cast<vector_size_t>(numRows),
+         std::move(partitions[destination])},
+        staged);
   }
 }
 

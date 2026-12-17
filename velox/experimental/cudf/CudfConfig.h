@@ -23,6 +23,10 @@
 #include <string>
 #include <unordered_map>
 
+namespace facebook::velox::core {
+class QueryConfig;
+}
+
 namespace facebook::velox::cudf_velox {
 
 struct CudfConfig {
@@ -82,6 +86,8 @@ struct CudfConfig {
   static constexpr const char* kUcxExchangeLogLevel{"cudf.exchange_log_level"};
   static constexpr const char* kUcxPartitionedOutputBatchRows{
       "cudf.partitioned_output_batch_rows"};
+  static constexpr const char* kUcxPressureChunkBytes{
+      "cudf.ucx_pressure_chunk_bytes"};
   static constexpr const char* kCudfKvikioCacheCopyThreads{
       "cudf.kvikio_cache_copy_threads"};
   /// Query configuration key for selecting UCX exchange compression.
@@ -95,6 +101,9 @@ struct CudfConfig {
   /// Singleton CudfConfig instance.
   /// Clients must set the configs below before invoking registerCudf().
   static CudfConfig& getInstance();
+
+  /// Resolve the UCX pressure target, with a query override if present.
+  static int64_t ucxPressureChunkBytesForQuery(const core::QueryConfig& config);
 
   /// Initialize from a map with the above keys.
   void initialize(std::unordered_map<std::string, std::string>&&);
@@ -159,6 +168,12 @@ struct CudfConfig {
   /// is reached, avoiding pathologically small exchange chunks. Set to 0 to
   /// disable accumulation.
   int64_t partitionedOutputBatchRows{10'000};
+
+  /// Opt-in UCX pressure mode. A positive estimated input byte target
+  /// disables sender concatenation and receiver decode lookahead. Senders
+  /// slice large inputs before partitioning and can shrink an unpublished
+  /// slice on device OOM. Zero leaves the existing exchange behavior intact.
+  int64_t ucxPressureChunkBytes{0};
 
   /// Threads that copy KvikIO data from the async data cache to the GPU. One
   /// pool for the whole process, created by the first cached GPU read.
