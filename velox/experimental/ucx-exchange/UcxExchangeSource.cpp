@@ -142,34 +142,41 @@ void UcxExchangeSource::process() {
       // Backpressure: don't post the next receive if the consumer queue is
       // overloaded. The source goes dormant (not in work queue) and will be
       // woken by UcxExchangeClient::next() calling resumeFromBackpressure()
-      // when the queue drains below the low water mark.
+      // when the queue drains. The check and the transition to dormant must
+      // share the dequeue lock so a consumer cannot miss this wakeup.
       //
       // This creates natural backpressure: the server's tagSend for data
       // will block at rendezvous until we post a matching tagRecv. For
       // intra-node: the server's publish future won't resolve until we poll.
-      int32_t queueSize = queue_->size();
-      if (queueSize > kBackpressureHighWaterMark) {
-        if (!backpressureActive_.exchange(true, std::memory_order_acq_rel)) {
-          VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
-                  << "] pausing, queueSize=" << queueSize
-                  << " > highWater=" << kBackpressureHighWaterMark;
+      {
+        std::lock_guard<std::mutex> l(queue_->mutex());
+        if (backpressureActive_) {
+          break;
         }
-        // Go dormant — do NOT re-enqueue into work queue.
-        // UcxExchangeClient::next() will call resumeFromBackpressure().
-        break;
+        if (queue_->shouldPauseReceiveLocked(/*paused=*/false)) {
+          backpressureActive_ = true;
+          queue_->recordReceiveStallLocked();
+          VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
+                  << "] pausing, queueSize=" << queue_->size()
+                  << " queueBytes=" << queue_->totalBytes();
+          break;
+        }
       }
 
       if (isIntraNodeTransfer_) {
         // INTRA-NODE TRANSFER: Use registry instead of UCXX
-        setStateIf(
-            ReceiverState::ReadyToReceive,
-            ReceiverState::WaitingForIntraNodeData);
-        waitForIntraNodeData();
+        if (setStateIf(
+                ReceiverState::ReadyToReceive,
+                ReceiverState::WaitingForIntraNodeData)) {
+          waitForIntraNodeData();
+        }
       } else {
         // REMOTE EXCHANGE: Use UCXX for metadata and data
-        setStateIf(
-            ReceiverState::ReadyToReceive, ReceiverState::WaitingForMetadata);
-        getMetadata();
+        if (setStateIf(
+                ReceiverState::ReadyToReceive,
+                ReceiverState::WaitingForMetadata)) {
+          getMetadata();
+        }
       }
     } break;
     case ReceiverState::WaitingForMetadata:
@@ -250,10 +257,17 @@ void UcxExchangeSource::close() {
   communicator_->addToWorkQueue(getSelfPtr());
 }
 
+bool UcxExchangeSource::clearBackpressureLocked() {
+  if (!backpressureActive_ || closed_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  backpressureActive_ = false;
+  return true;
+}
+
 void UcxExchangeSource::resumeFromBackpressure() {
-  bool expected = true;
-  if (backpressureActive_.compare_exchange_strong(
-          expected, false, std::memory_order_acq_rel)) {
+  // close() independently schedules cleanup, even for a dormant source.
+  if (!closed_.load(std::memory_order_acquire)) {
     VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
             << "] resumed by consumer, queueSize=" << queue_->size();
     communicator_->addToWorkQueue(getSelfPtr());

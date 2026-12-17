@@ -92,6 +92,8 @@ struct CudfConfig {
       "cudf.partitioned_output_batch_rows"};
   static constexpr const char* kUcxPressureChunkBytes{
       "cudf.ucx_pressure_chunk_bytes"};
+  static constexpr const char* kUcxReceiveQueueBytes{
+      "cudf.ucx_receive_queue_bytes"};
   static constexpr const char* kUcxDecodeAhead{"cudf.ucx_decode_ahead"};
   static constexpr const char* kCudfKvikioCacheCopyThreads{
       "cudf.kvikio_cache_copy_threads"};
@@ -115,6 +117,9 @@ struct CudfConfig {
 
   /// Resolve the UCX pressure target, with a query override if present.
   static int64_t ucxPressureChunkBytesForQuery(const core::QueryConfig& config);
+
+  /// Resolve the soft UCX receive queue limit, with a query override if set.
+  int64_t ucxReceiveQueueBytesForQuery(const core::QueryConfig& config) const;
 
   /// Resolve receiver lookahead independently of sender pressure chunking.
   bool ucxDecodeAheadForQuery(const core::QueryConfig& config) const;
@@ -188,6 +193,10 @@ struct CudfConfig {
   /// slice large inputs before partitioning and can shrink an unpublished
   /// slice on device OOM. Zero leaves the existing exchange behavior intact.
   int64_t ucxPressureChunkBytes{0};
+
+  /// Soft byte threshold per UCX receive queue for packed GPU buffers.
+  /// Zero uses count-only backpressure. In-flight receives are not counted.
+  int64_t ucxReceiveQueueBytes{0};
 
   /// Explicit receiver override. Unset follows the sender pressure mode.
   std::optional<bool> ucxDecodeAhead;

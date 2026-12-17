@@ -107,14 +107,12 @@ class UcxExchangeSource
     registered_.store(true, std::memory_order_release);
   }
 
-  /// @brief Called by UcxExchangeClient::next() on the consumer (driver)
-  /// thread to wake up this source after it went dormant due to backpressure.
-  /// Uses CAS to ensure exactly one wake-up per dormant period.
-  void resumeFromBackpressure();
+  /// Claims a dormant source for wakeup. The caller must hold the queue lock
+  /// and have checked that the queue is ready to resume paused sources.
+  bool clearBackpressureLocked();
 
-  // Backpressure thresholds. Public so UcxExchangeClient can use them.
-  static constexpr int32_t kBackpressureHighWaterMark = 32;
-  static constexpr int32_t kBackpressureLowWaterMark = 16;
+  /// Schedules a claimed wakeup outside the queue lock.
+  void resumeFromBackpressure();
 
   // Returns runtime statistics. ExchangeSource is expected to report
   // background CPU time by including a runtime metric named
@@ -284,10 +282,9 @@ class UcxExchangeSource
   /// When true, intra-node transfer optimizations bypass UCXX transfers.
   bool isIntraNodeTransfer_{false};
 
-  // Backpressure: when queue exceeds kBackpressureHighWaterMark, the source
-  // goes dormant. The consumer thread wakes it via resumeFromBackpressure()
-  // when the queue drains to kBackpressureLowWaterMark.
-  std::atomic<bool> backpressureActive_{false};
+  // Guarded by queue_->mutex(). A dequeue claims the wakeup under the same
+  // lock as declaring dormancy.
+  bool backpressureActive_{false};
 
   // Some metrics/counters:
   UcxExchangeMetrics metrics_;

@@ -58,9 +58,13 @@ using PackedTableWithStreamPtr = std::unique_ptr<PackedTableWithStream>;
 
 class UcxExchangeQueue {
  public:
-  explicit UcxExchangeQueue(int32_t numberOfConsumers)
-      : numberOfConsumers_{numberOfConsumers} {
+  explicit UcxExchangeQueue(
+      int32_t numberOfConsumers,
+      int64_t receiveQueueBytes = 0)
+      : numberOfConsumers_{numberOfConsumers},
+        receiveQueueBytes_{receiveQueueBytes} {
     VELOX_CHECK_GE(numberOfConsumers, 1);
+    VELOX_CHECK_GE(receiveQueueBytes, 0);
   }
 
   ~UcxExchangeQueue() {
@@ -116,12 +120,32 @@ class UcxExchangeQueue {
     return size_.load(std::memory_order_relaxed);
   }
 
-  /// Returns the total bytes held by packed tables in 'this'.
+  /// Tests the same pressure conditions for dormancy and wakeup. A paused
+  /// source observes the lower page threshold; the byte threshold is shared.
+  /// Only queued bytes are counted, so a page of any size can start when
+  /// the queue is empty. Requires 'mutex_'.
+  bool shouldPauseReceiveLocked(bool paused) const {
+    return size() >
+        (paused ? kBackpressureLowWaterMark : kBackpressureHighWaterMark) ||
+        (receiveQueueBytes_ > 0 && totalBytes_ >= receiveQueueBytes_);
+  }
+
+  // Requires 'mutex_'.
+  void recordReceiveStallLocked() {
+    ++receiveStalls_;
+  }
+
+  int64_t receiveStallsLocked() const {
+    return receiveStalls_;
+  }
+
+  /// Returns the total bytes held by packed tables in 'this'. Requires
+  /// 'mutex_'.
   int64_t totalBytes() const {
     return totalBytes_;
   }
 
-  /// Returns the maximum value of total bytes.
+  /// Returns the maximum value of total bytes. Requires 'mutex_'.
   uint64_t peakBytes() const {
     return peakBytes_;
   }
@@ -147,6 +171,9 @@ class UcxExchangeQueue {
   void close();
 
  private:
+  static constexpr int32_t kBackpressureHighWaterMark = 32;
+  static constexpr int32_t kBackpressureLowWaterMark = 16;
+
   // Publishes the depth of 'queue_' to 'size_'. Call with 'mutex_' held after
   // every mutation of 'queue_'.
   void publishSizeLocked() {
@@ -155,6 +182,7 @@ class UcxExchangeQueue {
 
   std::vector<ContinuePromise> closeLocked() {
     queue_.clear();
+    totalBytes_ = 0;
     publishSizeLocked();
     return clearAllPromisesLocked();
   }
@@ -200,6 +228,7 @@ class UcxExchangeQueue {
   }
 
   const int32_t numberOfConsumers_;
+  const int64_t receiveQueueBytes_;
 
   int numCompleted_{0};
   int numSources_{0};
@@ -209,9 +238,7 @@ class UcxExchangeQueue {
   std::mutex mutex_;
   std::deque<PackedTableWithStreamPtr> queue_;
   // Depth of 'queue_', maintained under 'mutex_' so that size() and empty() can
-  // be read without it. The Communicator progress thread polls the depth on
-  // every UcxExchangeSource::process() call to decide backpressure, and taking
-  // 'mutex_' there would contend with dequeueLocked() on the driver threads.
+  // be read without it.
   // Reading queue_.size() unlocked is not an option: std::deque computes it by
   // subtracting iterators over the node map, so a concurrent push_back or
   // pop_front that crosses a node boundary can yield an arbitrary value.
@@ -224,6 +251,8 @@ class UcxExchangeQueue {
   std::string error_;
   // Total size of packed tables in queue.
   int64_t totalBytes_{0};
+  // Number of times a source went dormant due to receive backpressure.
+  int64_t receiveStalls_{0};
   // Number of packed tables received.
   int64_t receivedTables_{0};
   // Total size of packed tables received. Used to calculate an average

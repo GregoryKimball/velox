@@ -117,6 +117,25 @@ TEST(ConfigTest, ucxDecodeAheadOverride) {
   EXPECT_FALSE(config.ucxDecodeAheadForQuery(noLookahead));
 }
 
+TEST(ConfigTest, ucxReceiveQueueBytesOverride) {
+  CudfConfig config;
+  const core::QueryConfig defaults{{}};
+  EXPECT_EQ(config.ucxReceiveQueueBytesForQuery(defaults), 0);
+  config.initialize({{CudfConfig::kUcxReceiveQueueBytes, "67108864"}});
+  EXPECT_EQ(config.ucxReceiveQueueBytesForQuery(defaults), 67'108'864);
+  const core::QueryConfig disabled{{{CudfConfig::kUcxReceiveQueueBytes, "0"}}};
+  EXPECT_EQ(config.ucxReceiveQueueBytesForQuery(disabled), 0);
+  EXPECT_TRUE(config.ucxDecodeAheadForQuery(defaults));
+
+  const core::QueryConfig negative{{{CudfConfig::kUcxReceiveQueueBytes, "-1"}}};
+  VELOX_ASSERT_USER_THROW(
+      config.ucxReceiveQueueBytesForQuery(negative),
+      "cudf.ucx_receive_queue_bytes must be non-negative");
+  VELOX_ASSERT_USER_THROW(
+      config.initialize({{CudfConfig::kUcxReceiveQueueBytes, "-1"}}),
+      "cudf.ucx_receive_queue_bytes must be non-negative");
+}
+
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},

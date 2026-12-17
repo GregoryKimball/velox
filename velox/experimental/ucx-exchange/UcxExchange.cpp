@@ -147,7 +147,11 @@ BlockingReason UcxExchange::isBlocked(ContinueFuture* future) {
       operatorCtx_->task()->splitsFinished(
           planNodeId(), *operatorCtx_->driverCtx());
     }
-    recordExchangeClientStats();
+    // The queue counters are cumulative. Snapshot at EOS or close, not on
+    // every page, to keep metric collection off the receive hot path.
+    if (atEnd_) {
+      recordExchangeClientStats();
+    }
     return BlockingReason::kNotBlocked;
   }
 
@@ -276,8 +280,8 @@ void UcxExchange::recordExchangeClientStats() {
     return;
   }
 
-  auto lockedStats = stats_.wlock();
   const auto exchangeClientStats = exchangeClient_->stats();
+  auto lockedStats = stats_.wlock();
   for (const auto& [name, value] : exchangeClientStats) {
     lockedStats->runtimeStats.erase(name);
     lockedStats->runtimeStats.insert({name, value});
