@@ -102,6 +102,7 @@ struct CudfConfig {
       "cudf.exchange_compression"};
   /// Query session configs for the cuDF Operators.
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
+  static constexpr const char* kCudfTopNTraceNodeId{"cudf.topn_trace_node_id"};
   static constexpr const char* kCudfWindowRankOutputBatchRows{
       "cudf.window_rank_output_batch_rows"};
   static constexpr const char* kCudfWindowRankKeysOnlyEnabled{
@@ -305,6 +306,9 @@ struct CudfConfig {
   std::optional<int32_t> batchSizeMaxThreshold;
   // Query config key for the TopN batch size in the cuDF TopN operator.
   int32_t topNBatchSize{5};
+
+  /// Empty unless tracing the candidates of one TopN plan node.
+  std::string topNTraceNodeId;
 
   /// Maximum output rows per gather for an unsorted, single RANK() with one
   /// partition key and one sort key. Zero uses the regular window path.

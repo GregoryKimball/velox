@@ -18,11 +18,13 @@
 #include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/merge.hpp>
 #include <cudf/sorting.hpp>
+#include <folly/json.h>
 
 #include <algorithm>
 #include <limits>
@@ -50,7 +52,11 @@ CudfTopN::CudfTopN(
               topNNode->count(),
               std::numeric_limits<int32_t>::max()))),
       topNNode_(topNNode),
-      cudaEvent_(std::make_unique<CudaEvent>(cudaEventDisableTiming)) {
+      cudaEvent_(std::make_unique<CudaEvent>(cudaEventDisableTiming)),
+      traceEnabled_(
+          driverCtx->queryConfig().get<std::string>(
+              CudfConfig::kCudfTopNTraceNodeId,
+              CudfConfig::getInstance().topNTraceNodeId) == topNNode->id()) {
   kBatchSize_ = driverCtx->queryConfig().get<int32_t>(
       CudfConfig::kCudfTopNBatchSize, kBatchSize_);
   const auto numColumns{outputType_->children().size()};
@@ -77,6 +83,41 @@ CudfTopN::CudfTopN(
             ? cudf::null_order::BEFORE
             : cudf::null_order::AFTER);
   }
+}
+
+// Diagnostic only. Capture input before it participates in any cross-batch
+// merge. Export synchronizes the input stream, so a passing trace run is not
+// sufficient to rule out a stream-ordering issue in the uninstrumented run.
+void CudfTopN::traceRows(const CudfVector& vector, bool input) {
+  const auto limit =
+      input ? std::min(vector.size(), traceRowsRemaining_) : vector.size();
+  auto rows = folly::dynamic::array();
+  if (limit > 0) {
+    const auto stream = vector.stream();
+    const auto view = vector.getTableView();
+    const auto selected = limit == vector.size()
+        ? view
+        : cudf::slice(view, {0, limit}, stream).front();
+    const auto host = with_arrow::toVeloxColumn(
+        selected, pool(), outputType_, "", stream, get_temp_mr());
+    stream.sync();
+    for (vector_size_t row = 0; row < host->size(); ++row) {
+      auto columns = folly::dynamic::array();
+      for (const auto& column : host->children()) {
+        columns.push_back(
+            column->isNullAt(row) ? folly::dynamic(nullptr)
+                                  : folly::dynamic(column->toString(row)));
+      }
+      rows.push_back(std::move(columns));
+    }
+  }
+  if (input) {
+    traceRowsRemaining_ -= limit;
+  }
+  const auto trace = folly::dynamic::object("task", taskId())(
+      "node", topNNode_->id())("input", input)(
+      "truncated", limit != vector.size())("rows", std::move(rows));
+  LOG(INFO) << "CUDF_TOPN_TRACE " << folly::toJson(trace);
 }
 
 CudfVectorPtr CudfTopN::mergeTopK(
@@ -159,6 +200,9 @@ void CudfTopN::doAddInput(RowVectorPtr input) {
   // If got kBatchSize_ batches, concat batches and topk once.
   // During getOutput, concat batches and topk once.
   topNBatches_.push_back(getTopKBatch(cudfInput, count_));
+  if (traceEnabled_) [[unlikely]] {
+    traceRows(*cudfInput, true);
+  }
   // sum of sizes of topNBatches_ >= count_, then concat and topk once.
   auto totalSize = std::accumulate(
       topNBatches_.begin(),
@@ -189,6 +233,9 @@ RowVectorPtr CudfTopN::doGetOutput() {
   auto stream = topNBatches_[0]->stream();
   auto mr = get_output_mr();
   auto result = mergeTopK(topNBatches_, count_, stream, mr);
+  if (traceEnabled_) [[unlikely]] {
+    traceRows(*result, false);
+  }
   topNBatches_.clear();
   finished_ = noMoreInput_ && topNBatches_.empty();
   return result;

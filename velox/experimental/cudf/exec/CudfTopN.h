@@ -67,6 +67,8 @@ class CudfTopN : public CudfOperatorBase {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr);
 
+  void traceRows(const CudfVector& vector, bool input);
+
   // As the inputs are added to TopN operator, we use topNBatches_
   // (a vector of CudfVectorPtrs) to keep track of the topN rows of each input.
   // We only update the topNBatches_ if number of batches >= kBatchSize_
@@ -76,5 +78,7 @@ class CudfTopN : public CudfOperatorBase {
   int32_t kBatchSize_{5};
   bool finished_ = false;
   std::unique_ptr<CudaEvent> cudaEvent_;
+  const bool traceEnabled_;
+  vector_size_t traceRowsRemaining_{10'000};
 };
 } // namespace facebook::velox::cudf_velox
