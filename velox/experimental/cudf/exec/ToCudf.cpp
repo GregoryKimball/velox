@@ -743,6 +743,9 @@ void CudfConfig::initialize(
         it->second);
     windowRankOutputBatchRows = rows.value();
   }
+  if (auto it = config.find(kCudfWindowCpuFallback); it != config.end()) {
+    windowCpuFallback = folly::to<bool>(it->second);
+  }
   if (config.find(kCudfTimestampUnit) != config.end()) {
     const auto& unit = config[kCudfTimestampUnit];
     if (unit == "s") {

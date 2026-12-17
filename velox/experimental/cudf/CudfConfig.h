@@ -97,6 +97,8 @@ struct CudfConfig {
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
   static constexpr const char* kCudfWindowRankOutputBatchRows{
       "cudf.window_rank_output_batch_rows"};
+  static constexpr const char* kCudfWindowCpuFallback{
+      "cudf.window_cpu_fallback"};
 
   /// Singleton CudfConfig instance.
   /// Clients must set the configs below before invoking registerCudf().
@@ -276,6 +278,9 @@ struct CudfConfig {
   /// Maximum output rows per gather for an unsorted, single RANK() with one
   /// partition key and one sort key. Zero uses the regular window path.
   int32_t windowRankOutputBatchRows{0};
+
+  /// Keep Velox Window on CPU, without disabling adjacent GPU operators.
+  bool windowCpuFallback{false};
 
   /// Timestamp unit for cuDF timestamp types.
   /// Can be configured via kCudfTimestampUnit with string values:

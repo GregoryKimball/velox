@@ -367,6 +367,38 @@ TEST_F(CudfWindowTest, boundedRankKeepsDefaultAndIneligiblePaths) {
   }
 }
 
+TEST_F(CudfWindowTest, rankWithCpuWindowOverride) {
+  const auto data = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int32_t>({1, 1, 2, 2}),
+       makeFlatVector<int64_t>({30, 20, 10, 10})});
+  const auto plan = PlanBuilder()
+                        .values({data})
+                        .filter("v > 0")
+                        .window({"rank() over (partition by p order by v) as r"})
+                        .planNode();
+  cudf_velox::unregisterCudf();
+  const auto expected = AssertQueryBuilder(plan).copyResults(pool());
+  cudf_velox::registerCudf();
+  const auto task =
+      AssertQueryBuilder(plan)
+          .config(cudf_velox::CudfConfig::kCudfAllowCpuFallback, "true")
+          .config(cudf_velox::CudfConfig::kCudfWindowCpuFallback, "true")
+          .assertResults(expected);
+
+  bool hasCpuWindow = false;
+  bool hasGpuFilter = false;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      EXPECT_NE(op.operatorType, "CudfWindow");
+      hasCpuWindow |= op.operatorType == "Window";
+      hasGpuFilter |= op.operatorType == "CudfFilterProject";
+    }
+  }
+  EXPECT_TRUE(hasCpuWindow);
+  EXPECT_TRUE(hasGpuFilter);
+}
+
 TEST_F(CudfWindowTest, denseRankPartitionOrder) {
   auto data = makeRowVector(
       {"id", "val"},
