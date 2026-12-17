@@ -50,9 +50,8 @@ UcxExchange::UcxExchange(
       preferredOutputBatchBytes_{
           driverCtx->queryConfig().preferredOutputBatchBytes()},
       compression_{exchangeCompression(driverCtx->queryConfig())},
-      decodeAhead_{
-          CudfConfig::ucxPressureChunkBytesForQuery(driverCtx->queryConfig()) ==
-          0},
+      decodeAhead_{CudfConfig::getInstance().ucxDecodeAheadForQuery(
+          driverCtx->queryConfig())},
       processSplits_{driverCtx->driverId == 0},
       pipelineId_{driverCtx->pipelineId},
       driverId_{driverCtx->driverId},

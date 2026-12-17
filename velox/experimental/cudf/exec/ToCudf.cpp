@@ -574,6 +574,14 @@ int64_t CudfConfig::ucxPressureChunkBytesForQuery(
   return bytes;
 }
 
+bool CudfConfig::ucxDecodeAheadForQuery(const core::QueryConfig& config) const {
+  return config.get<bool>(
+      kUcxDecodeAhead,
+      ucxDecodeAhead.value_or(
+          config.get<int64_t>(kUcxPressureChunkBytes, ucxPressureChunkBytes) ==
+          0));
+}
+
 void CudfConfig::initialize(
     std::unordered_map<std::string, std::string>&& config) {
   if (config.find(kCudfEnabled) != config.end()) {
@@ -749,6 +757,9 @@ void CudfConfig::initialize(
     VELOX_USER_CHECK_GE(
         bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
     ucxPressureChunkBytes = bytes;
+  }
+  if (const auto it = config.find(kUcxDecodeAhead); it != config.end()) {
+    ucxDecodeAhead = folly::to<bool>(it->second);
   }
   if (config.find(kCudfKvikioCacheCopyThreads) != config.end()) {
     const auto threads =

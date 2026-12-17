@@ -1821,7 +1821,11 @@ Note: These configurations are experimental and subject to change.
    * - cudf.ucx_pressure_chunk_bytes
      - integer
      - 0
-     - Opt-in UCX GPU memory pressure mode. A positive value is the estimated input bytes per slice, not a hard device-memory or wire-size limit. The sender partitions one input at a time without concatenating batches and halves an unpublished slice on device OOM, down to one row. The receiver decodes only the current page. A query can override the worker default. This setting does not change the exchange compression format or apply to non-UCX operators.
+     - Opt-in UCX GPU memory pressure mode. A positive value is the estimated input bytes per slice, not a hard device-memory or wire-size limit. The sender partitions one input at a time without concatenating batches and halves an unpublished slice on device OOM, down to one row. Unless overridden, the receiver decodes only the current page. A query can override the worker default. This setting does not change the exchange compression format or apply to non-UCX operators.
+   * - cudf.ucx_decode_ahead
+     - boolean
+     - unset
+     - Overrides receiver lookahead independently of sender chunking. When unset, the receiver decodes ahead only when the effective pressure chunk target is zero. Does not change the compression format.
    * - cudf.function_engine
      - string
      - presto

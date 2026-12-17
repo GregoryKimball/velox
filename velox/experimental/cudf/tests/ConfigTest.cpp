@@ -18,6 +18,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/core/QueryConfig.h"
 
 #include <gtest/gtest.h>
 
@@ -99,6 +100,21 @@ TEST(ConfigTest, windowRankFilterEnabled) {
   EXPECT_TRUE(config.windowRankFilterEnabled);
   config.initialize({{CudfConfig::kCudfWindowRankFilterEnabled, "false"}});
   EXPECT_FALSE(config.windowRankFilterEnabled);
+}
+
+TEST(ConfigTest, ucxDecodeAheadOverride) {
+  CudfConfig config;
+  const core::QueryConfig defaults{{}};
+  EXPECT_TRUE(config.ucxDecodeAheadForQuery(defaults));
+  config.initialize({{CudfConfig::kUcxPressureChunkBytes, "67108864"}});
+  EXPECT_FALSE(config.ucxDecodeAheadForQuery(defaults));
+  config.initialize({{CudfConfig::kUcxDecodeAhead, "true"}});
+  EXPECT_TRUE(config.ucxDecodeAheadForQuery(defaults));
+  const core::QueryConfig noLookahead{{
+      {CudfConfig::kUcxPressureChunkBytes, "0"},
+      {CudfConfig::kUcxDecodeAhead, "false"},
+  }};
+  EXPECT_FALSE(config.ucxDecodeAheadForQuery(noLookahead));
 }
 
 TEST(ConfigTest, cudfConfig) {

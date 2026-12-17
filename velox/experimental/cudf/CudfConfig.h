@@ -92,6 +92,7 @@ struct CudfConfig {
       "cudf.partitioned_output_batch_rows"};
   static constexpr const char* kUcxPressureChunkBytes{
       "cudf.ucx_pressure_chunk_bytes"};
+  static constexpr const char* kUcxDecodeAhead{"cudf.ucx_decode_ahead"};
   static constexpr const char* kCudfKvikioCacheCopyThreads{
       "cudf.kvikio_cache_copy_threads"};
   /// Query configuration key for selecting UCX exchange compression.
@@ -114,6 +115,9 @@ struct CudfConfig {
 
   /// Resolve the UCX pressure target, with a query override if present.
   static int64_t ucxPressureChunkBytesForQuery(const core::QueryConfig& config);
+
+  /// Resolve receiver lookahead independently of sender pressure chunking.
+  bool ucxDecodeAheadForQuery(const core::QueryConfig& config) const;
 
   /// Initialize from a map with the above keys.
   void initialize(std::unordered_map<std::string, std::string>&&);
@@ -184,6 +188,9 @@ struct CudfConfig {
   /// slice large inputs before partitioning and can shrink an unpublished
   /// slice on device OOM. Zero leaves the existing exchange behavior intact.
   int64_t ucxPressureChunkBytes{0};
+
+  /// Explicit receiver override. Unset follows the sender pressure mode.
+  std::optional<bool> ucxDecodeAhead;
 
   /// Threads that copy KvikIO data from the async data cache to the GPU. One
   /// pool for the whole process, created by the first cached GPU read.
