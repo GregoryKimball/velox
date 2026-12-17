@@ -15,7 +15,95 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 
+#include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
+
 namespace facebook::velox::ucx_exchange {
+
+bool UcxExchangeQueue::receiveFitsLocked(
+    std::optional<int64_t> bytes,
+    bool waiting) const {
+  if (size() >
+      (waiting ? kBackpressureLowWaterMark : kBackpressureHighWaterMark)) {
+    return false;
+  }
+  // Admit one oversized remote page if no other payload bytes are held.
+  if (bytes && totalBytes_ == 0 && inFlightBytes_ == 0) {
+    return true;
+  }
+  // Subtract to avoid overflowing with a large advertised payload.
+  if (totalBytes_ >= receiveQueueBytes_ ||
+      inFlightBytes_ >= receiveQueueBytes_ - totalBytes_) {
+    return false;
+  }
+  return bytes.value_or(0) <= receiveQueueBytes_ - totalBytes_ - inFlightBytes_;
+}
+
+bool UcxExchangeQueue::reserveReceive(
+    UcxExchangeSource& source,
+    std::optional<int64_t> bytes,
+    bool& waiting) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (atEnd_) {
+    return false;
+  }
+  if (waiting) {
+    auto& head = receiveWaiters_.front();
+    if (head.source.lock().get() != &source) {
+      return false;
+    }
+    head.notified = false;
+    if (!receiveFitsLocked(bytes, /*waiting=*/true)) {
+      return false;
+    }
+    receiveWaiters_.pop_front();
+    waiting = false;
+  } else if (
+      !receiveWaiters_.empty() || !receiveFitsLocked(bytes, /*waiting=*/false)) {
+    receiveWaiters_.push_back({source.weak_from_this(), bytes});
+    waiting = true;
+    recordReceiveStallLocked();
+    return false;
+  }
+  inFlightBytes_ += bytes.value_or(0);
+  return true;
+}
+
+void UcxExchangeQueue::cancelReceiveWait(UcxExchangeSource& source) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::erase_if(receiveWaiters_, [&](const auto& waiter) {
+      return waiter.source.lock().get() == &source;
+    });
+  }
+  notifyReceiveWaiter();
+}
+
+void UcxExchangeQueue::notifyReceiveWaiter() {
+  std::shared_ptr<UcxExchangeSource> source;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (atEnd_ || receiveWaiters_.empty()) {
+      return;
+    }
+    auto& head = receiveWaiters_.front();
+    if (head.notified || !receiveFitsLocked(head.bytes, /*waiting=*/true)) {
+      return;
+    }
+    source = head.source.lock();
+    head.notified = true;
+  }
+  if (source) {
+    source->resumeFromBackpressure();
+  }
+}
+
+void UcxExchangeQueue::releaseReceive(int64_t bytes) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    releaseReceiveLocked(bytes);
+  }
+  notifyReceiveWaiter();
+}
 
 void UcxExchangeQueue::noMoreSources() {
   std::vector<ContinuePromise> promises;

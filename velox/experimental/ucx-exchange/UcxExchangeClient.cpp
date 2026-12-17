@@ -166,6 +166,9 @@ UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
   }
 
   // Outside of lock: resume backpressured sources and fulfill stale promise.
+  if (data && queue_->hasReceiveBudget()) {
+    queue_->notifyReceiveWaiter();
+  }
   for (auto& source : sourcesToResume) {
     source->resumeFromBackpressure();
   }

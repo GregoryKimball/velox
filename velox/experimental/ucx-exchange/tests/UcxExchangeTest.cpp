@@ -40,6 +40,7 @@
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/experimental/cudf/CudfConfig.h"
@@ -1148,15 +1149,18 @@ TEST_F(UcxExchangeFocusedTest, receiveQueueByteBackpressure) {
           continue;
         }
         read(kSmallRows, smallBytes);
-        // A page bigger than the limit is admitted after the queue drains
-        // below the threshold, even with one other page still in the queue.
+        // An intra-node pull already owns the buffer on the sender; remote
+        // metadata must wait for the remaining small page to drain.
         ASSERT_TRUE(await([&] { return stalls() >= 2; }));
-        EXPECT_EQ(client->queue()->size(), 2);
+        EXPECT_EQ(client->queue()->size(), intraNode ? 2 : 1);
       } else {
         ASSERT_TRUE(await([&] { return client->queue()->size() == 4; }));
         read(kSmallRows, smallBytes);
       }
       read(kSmallRows, smallBytes);
+      if (useLimit && !intraNode) {
+        ASSERT_TRUE(await([&] { return stalls() >= 3; }));
+      }
       read(kLargeRows, largeBytes);
       read(kSmallRows, smallBytes);
 
@@ -1168,11 +1172,167 @@ TEST_F(UcxExchangeFocusedTest, receiveQueueByteBackpressure) {
         EXPECT_EQ(client->next(0, &atEnd, nullptr), nullptr);
       }
       EXPECT_TRUE(atEnd);
-      EXPECT_EQ(stalls(), useLimit ? 2 : 0);
+      EXPECT_EQ(stalls(), useLimit ? (intraNode ? 2 : 3) : 0);
       EXPECT_EQ(
           client->stats().at("ucxExchangeClient.receiveQueuePeakBytes").max,
-          largeBytes + (useLimit ? 1 : 3) * smallBytes);
+          largeBytes + (useLimit ? (intraNode ? 1 : 0) : 3) * smallBytes);
     }
+  }
+}
+
+TEST_F(UcxExchangeFocusedTest, remoteReceivesWaitForSharedByteBudget) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = false;
+  SCOPE_EXIT {
+    config.intraNodeExchange = previousIntraNode;
+  };
+  constexpr int kSources = 3;
+  constexpr vector_size_t kSmallRows = 128;
+  constexpr vector_size_t kLargeRows = 20'000;
+  const auto rowType = ROW({"c0"}, {INTEGER()});
+  const auto stream = cudf::get_default_stream();
+  const auto small = makeTable(kSmallRows, rowType, stream);
+  const auto large = makeTable(kLargeRows, rowType, stream);
+  const auto await = [](auto ready) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!ready() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return ready();
+  };
+
+  enum class Outcome { Drain, Close, Error };
+  std::vector<Outcome> outcomes{Outcome::Drain, Outcome::Close};
+#ifndef NDEBUG
+  outcomes.push_back(Outcome::Error);
+  using common::testutil::TestValue;
+  const bool testValueEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValueEnabled) {
+      TestValue::disable();
+    }
+  };
+#endif
+  for (const auto outcome : outcomes) {
+    SCOPED_TRACE(static_cast<int>(outcome));
+    auto seed = std::make_unique<cudf::packed_columns>(
+        cudf::pack(small->view(), stream));
+    const auto smallBytes = seed->gpu_data->size();
+    ASSERT_GT(smallBytes, 0);
+    stream.sync();
+    const auto prefix = getUniqueTaskPrefix();
+    std::vector<std::shared_ptr<exec::Task>> tasks;
+    SCOPE_EXIT {
+      for (auto& task : tasks) {
+        queueManager()->removeTask(task->taskId());
+      }
+    };
+    UcxExchangeClient client(prefix + "sink", 0, 1, 2 * smallBytes);
+    const auto queue = client.queue();
+    SCOPED_TESTVALUE_SET(
+        "UcxExchangeSource::receiveReservedData",
+        std::function<void(UcxExchangeSource*)>([outcome, queue](auto*) {
+          if (outcome == Outcome::Error) {
+            std::lock_guard<std::mutex> lock(queue->mutex());
+            EXPECT_GT(queue->inFlightBytesLocked(), 0);
+            VELOX_FAIL("Injected failure before posting UCX receive");
+          }
+        }));
+    {
+      // Below the metadata-admission threshold, but no oversized payload
+      // should allocate until this page is dequeued.
+      std::lock_guard<std::mutex> lock(queue->mutex());
+      std::vector<ContinuePromise> promises;
+      queue->enqueueLocked(
+          std::make_unique<PackedTableWithStream>(
+              std::move(seed), stream, kSmallRows),
+          promises);
+    }
+    size_t largeBytes = 0;
+    for (int i = 0; i < kSources; ++i) {
+      const auto id = prefix + "src" + std::to_string(i);
+      tasks.push_back(createSourceTask(id, pool_, rowType));
+      queueManager()->initializeTask(
+          tasks.back(),
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          /*numDestinations=*/1,
+          /*numDrivers=*/1,
+          /*transportOptions=*/"");
+      auto page = std::make_unique<cudf::packed_columns>(
+          cudf::pack(large->view(), stream));
+      largeBytes = page->gpu_data->size();
+      ASSERT_GT(largeBytes, 2 * smallBytes);
+      stream.sync();
+      queueManager()->enqueue(id, 0, std::move(page), kLargeRows);
+      queueManager()->noMoreData(id);
+      client.addRemoteTaskId(
+          std::dynamic_pointer_cast<exec::RemoteConnectorSplit>(
+              remoteSplit(id, 0).connectorSplit)
+              ->taskId);
+    }
+    client.noMoreRemoteTasks();
+    ASSERT_TRUE(await([&] {
+      std::lock_guard<std::mutex> lock(queue->mutex());
+      return queue->numReceiveWaitersLocked() == kSources &&
+          queue->inFlightBytesLocked() == 0;
+    }));
+    ASSERT_EQ(queue->size(), 1);
+
+    if (outcome == Outcome::Error) {
+      bool atEnd = false;
+      ASSERT_NE(client.next(0, &atEnd, nullptr), nullptr);
+      ASSERT_TRUE(await([&] {
+        std::lock_guard<std::mutex> lock(queue->mutex());
+        return queue->isInError() && queue->inFlightBytesLocked() == 0;
+      }));
+      VELOX_ASSERT_THROW(
+          client.next(0, &atEnd, nullptr),
+          "Injected failure before posting UCX receive");
+    }
+    if (outcome != Outcome::Drain) {
+      client.close();
+      ASSERT_TRUE(await([&] {
+        std::lock_guard<std::mutex> lock(queue->mutex());
+        return queue->numReceiveWaitersLocked() == 0 &&
+            queue->inFlightBytesLocked() == 0;
+      }));
+      EXPECT_TRUE(queue->empty());
+      continue;
+    }
+
+    bool atEnd = false;
+    for (int i = 0; i <= kSources; ++i) {
+      if (i > 0) {
+        // Do not let the consumer mask simultaneous oversized admissions.
+        ASSERT_TRUE(await([&] {
+          std::lock_guard<std::mutex> lock(queue->mutex());
+          return queue->size() == 1 && queue->inFlightBytesLocked() == 0 &&
+              queue->numReceiveWaitersLocked() == kSources - i;
+        }));
+      }
+      PackedTableWithStreamPtr page;
+      while (!page) {
+        ContinueFuture future = ContinueFuture::makeEmpty();
+        page = client.next(0, &atEnd, &future);
+        ASSERT_FALSE(atEnd);
+        if (!page) {
+          std::move(future).get(std::chrono::seconds(10));
+        }
+      }
+      EXPECT_EQ(page->numRows, i == 0 ? kSmallRows : kLargeRows);
+      EXPECT_EQ(page->gpuDataSize(), i == 0 ? smallBytes : largeBytes);
+    }
+    ASSERT_TRUE(await([&] {
+      EXPECT_EQ(client.next(0, &atEnd, nullptr), nullptr);
+      return atEnd;
+    }));
+    std::lock_guard<std::mutex> lock(queue->mutex());
+    EXPECT_EQ(queue->peakBytes(), largeBytes);
+    EXPECT_EQ(queue->numReceiveWaitersLocked(), 0);
+    EXPECT_EQ(queue->inFlightBytesLocked(), 0);
   }
 }
 

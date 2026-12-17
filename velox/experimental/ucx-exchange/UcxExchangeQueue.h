@@ -19,12 +19,18 @@
 #include <atomic>
 #include <cinttypes>
 #include <cuda/stream>
+#include <deque>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/vector/TypeAliases.h"
 
 namespace facebook::velox::ucx_exchange {
+
+class UcxExchangeSource;
 
 /// Struct that bundles received packed columns with the CUDA stream that was
 /// used to allocate their memory. This allows the receiver to reuse the same
@@ -122,12 +128,44 @@ class UcxExchangeQueue {
 
   /// Tests the same pressure conditions for dormancy and wakeup. A paused
   /// source observes the lower page threshold; the byte threshold is shared.
-  /// Only queued bytes are counted, so a page of any size can start when
-  /// the queue is empty. Requires 'mutex_'.
+  /// This is the early check before reading remote metadata. The size-aware
+  /// check before allocating also counts in-flight bytes. Requires 'mutex_'.
   bool shouldPauseReceiveLocked(bool paused) const {
     return size() >
         (paused ? kBackpressureLowWaterMark : kBackpressureHighWaterMark) ||
         (receiveQueueBytes_ > 0 && totalBytes_ >= receiveQueueBytes_);
+  }
+
+  bool hasReceiveBudget() const {
+    return receiveQueueBytes_ > 0;
+  }
+
+  /// Admit known-size remote receives in FIFO order, reserving their bytes.
+  /// An intra-node pull has no receive allocation (nullopt), but joins the
+  /// same FIFO so repeated pulls cannot keep an oversized remote page waiting.
+  /// 'waiting' is owned by the calling source's progress thread.
+  bool reserveReceive(
+      UcxExchangeSource& source,
+      std::optional<int64_t> bytes,
+      bool& waiting);
+  void cancelReceiveWait(UcxExchangeSource& source);
+  void notifyReceiveWaiter();
+
+  /// Release a reservation after the receive buffer is discarded.
+  void releaseReceive(int64_t bytes);
+
+  /// Release a reservation converted to queued bytes under the same lock.
+  void releaseReceiveLocked(int64_t bytes) {
+    VELOX_DCHECK_GE(inFlightBytes_, bytes);
+    inFlightBytes_ -= bytes;
+  }
+
+  int64_t inFlightBytesLocked() const {
+    return inFlightBytes_;
+  }
+
+  size_t numReceiveWaitersLocked() const {
+    return receiveWaiters_.size();
   }
 
   // Requires 'mutex_'.
@@ -174,6 +212,14 @@ class UcxExchangeQueue {
   static constexpr int32_t kBackpressureHighWaterMark = 32;
   static constexpr int32_t kBackpressureLowWaterMark = 16;
 
+  bool receiveFitsLocked(std::optional<int64_t> bytes, bool waiting) const;
+
+  struct ReceiveWaiter {
+    std::weak_ptr<UcxExchangeSource> source;
+    std::optional<int64_t> bytes;
+    bool notified{false};
+  };
+
   // Publishes the depth of 'queue_' to 'size_'. Call with 'mutex_' held after
   // every mutation of 'queue_'.
   void publishSizeLocked() {
@@ -181,6 +227,9 @@ class UcxExchangeQueue {
   }
 
   std::vector<ContinuePromise> closeLocked() {
+    if (hasReceiveBudget()) {
+      atEnd_ = true;
+    }
     queue_.clear();
     totalBytes_ = 0;
     publishSizeLocked();
@@ -251,6 +300,10 @@ class UcxExchangeQueue {
   std::string error_;
   // Total size of packed tables in queue.
   int64_t totalBytes_{0};
+  // Opt-in admission state, guarded by mutex_. No waiters are allocated
+  // when only count backpressure is enabled.
+  std::list<ReceiveWaiter> receiveWaiters_;
+  int64_t inFlightBytes_{0};
   // Number of times a source went dormant due to receive backpressure.
   int64_t receiveStalls_{0};
   // Number of packed tables received.
