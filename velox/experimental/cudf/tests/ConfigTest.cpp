@@ -29,6 +29,29 @@ TEST(ConfigTest, batchConcatThresholdDefaults) {
   EXPECT_FALSE(config.batchSizeMinBytes);
 }
 
+TEST(ConfigTest, groupbyMemoryControls) {
+  CudfConfig config;
+  EXPECT_EQ(config.finalGroupbyPartitions, 1);
+  EXPECT_EQ(config.partialGroupbyPreflushBytes, 0);
+  config.initialize(
+      {{CudfConfig::kCudfFinalGroupbyPartitions, "8"},
+       {CudfConfig::kCudfPartialGroupbyPreflushBytes, "67108864"}});
+  EXPECT_EQ(config.finalGroupbyPartitions, 8);
+  EXPECT_EQ(config.partialGroupbyPreflushBytes, 67'108'864);
+
+  for (const auto* invalid : {"0", "65", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize({{CudfConfig::kCudfFinalGroupbyPartitions, invalid}}),
+        "cudf.final_groupby_partitions must be an integer in [1, 64]");
+  }
+  for (const auto* invalid : {"-1", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize(
+            {{CudfConfig::kCudfPartialGroupbyPreflushBytes, invalid}}),
+        "cudf.partial_groupby_preflush_bytes must be a non-negative integer");
+  }
+}
+
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},

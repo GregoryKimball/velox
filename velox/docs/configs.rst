@@ -1791,6 +1791,14 @@ Note: These configurations are experimental and subject to change.
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
+   * - cudf.final_groupby_partitions
+     - integer
+     - 1
+     - Fixed hash partition count (1–64) for regular incremental ``CudfGroupbyFINAL`` with primitive keys. With more than one partition, this path takes precedence over ``cudf.streaming_groupby_enabled`` for eligible operators. Each batch is hash-routed once, partitions are merged serially, and final output is emitted one partition at a time. All groups remain on device. This reduces per-merge working space, but routing needs a copy of the input and skewed partitions may still grow large. Query config can override the worker default. Reports ``finalGroupbyPartitions`` when used.
+   * - cudf.partial_groupby_preflush_bytes
+     - integer
+     - 0
+     - For incremental partial and intermediate ``CudfGroupby``, emit retained state before aggregating the next batch when its estimated device bytes plus the input's estimated bytes reach this threshold. Zero disables it. This is not a hard memory limit and does not change the existing post-aggregation flush threshold. More frequent flushing can increase downstream traffic. Query config can override the worker default. Reports ``partialGroupbyPreflushes`` when used.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------

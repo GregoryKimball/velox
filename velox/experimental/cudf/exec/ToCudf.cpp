@@ -629,6 +629,27 @@ void CudfConfig::initialize(
     streamingGroupbyCapacityMultiplier =
         folly::to<double>(config[kCudfStreamingGroupbyCapacityMultiplier]);
   }
+  if (auto it = config.find(kCudfFinalGroupbyPartitions); it != config.end()) {
+    const auto count = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        count.hasValue() && count.value() >= 1 &&
+            count.value() <= kMaxFinalGroupbyPartitions,
+        "{} must be an integer in [1, {}]: {}",
+        kCudfFinalGroupbyPartitions,
+        kMaxFinalGroupbyPartitions,
+        it->second);
+    finalGroupbyPartitions = count.value();
+  }
+  if (auto it = config.find(kCudfPartialGroupbyPreflushBytes);
+      it != config.end()) {
+    const auto bytes = folly::tryTo<int64_t>(it->second);
+    VELOX_USER_CHECK(
+        bytes.hasValue() && bytes.value() >= 0,
+        "{} must be a non-negative integer: {}",
+        kCudfPartialGroupbyPreflushBytes,
+        it->second);
+    partialGroupbyPreflushBytes = bytes.value();
+  }
   if (config.find(kCudfFunctionNamePrefix) != config.end()) {
     functionNamePrefix = config[kCudfFunctionNamePrefix];
   }

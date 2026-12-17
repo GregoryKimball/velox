@@ -957,17 +957,24 @@ TEST_F(CudfDecimalTest, streamingDecimalAvgUnequalCounts) {
                   .partialAggregation({"c0"}, {"avg(c1)", "avg(c2)"})
                   .finalAggregation()
                   .planNode();
-  auto task = exec::test::AssertQueryBuilder(plan)
-                  .maxDrivers(1)
-                  .config(CudfFromVelox::kGpuBatchSizeRows, 6)
-                  .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
-                  .assertResults(expected);
-  const auto stats = exec::toPlanStats(task->taskStats());
-  EXPECT_GT(
-      stats.at(plan->id())
-          .customStats.at(std::string{kStreamingGroupbyUsedStat})
-          .sum,
-      0);
+  for (int32_t partitions : {1, 8}) {
+    SCOPED_TRACE(partitions);
+    auto task = exec::test::AssertQueryBuilder(plan)
+                    .maxDrivers(1)
+                    .config(CudfFromVelox::kGpuBatchSizeRows, 6)
+                    .config(core::QueryConfig::kMaxPartialAggregationMemory, 1)
+                    .config(CudfConfig::kCudfFinalGroupbyPartitions, partitions)
+                    .assertResults(expected);
+    const auto stats = exec::toPlanStats(task->taskStats());
+    const auto& customStats = stats.at(plan->id()).customStats;
+    if (partitions == 1) {
+      EXPECT_GT(customStats.at(std::string{kStreamingGroupbyUsedStat}).sum, 0);
+    } else {
+      EXPECT_EQ(
+          customStats.at(std::string{kFinalGroupbyPartitionsStat}).sum,
+          partitions);
+    }
+  }
 }
 
 TEST_F(CudfDecimalTest, decimalSumPartialFinalVarbinary) {

@@ -36,6 +36,10 @@ inline constexpr std::string_view kStreamingGroupbyUsedStat{
     "streamingGroupbyUsed"};
 inline constexpr std::string_view kStreamingGroupbyRebuildsStat{
     "streamingGroupbyRebuilds"};
+inline constexpr std::string_view kFinalGroupbyPartitionsStat{
+    "finalGroupbyPartitions"};
+inline constexpr std::string_view kPartialGroupbyPreflushesStat{
+    "partialGroupbyPreflushes"};
 
 // Type-specific adapter between Velox final-aggregation state and libcudf's
 // flattened streaming_groupby request/result interface. prepareInput() must be
@@ -192,7 +196,7 @@ class CudfGroupby : public CudfOperatorBase {
   void initialize() override;
 
   bool needsInput() const override {
-    return !noMoreInput_;
+    return !noMoreInput_ && !pendingPartialInput_;
   }
 
   exec::BlockingReason isBlocked(ContinueFuture* /* unused */) override {
@@ -219,9 +223,10 @@ class CudfGroupby : public CudfOperatorBase {
       cuda::stream_ref stream,
       rmm::device_async_resource_ref mr);
 
-  // Converts the merged per-key states in 'bufferedResult_' to final output
-  // without regrouping. Keeps key columns as-is.
+  // Converts merged per-key states to final output without regrouping. Keeps
+  // key columns as-is.
   CudfVectorPtr finalizeGroupedStates(
+      CudfVectorPtr state,
       std::vector<std::unique_ptr<GroupbyAggregator>>& aggregators);
 
   CudfVectorPtr releaseAndResetBufferedResult();
@@ -244,6 +249,7 @@ class CudfGroupby : public CudfOperatorBase {
 
   void computePartialGroupbyIncrementally(CudfVectorPtr tbl);
   void computeFinalGroupbyIncrementally(CudfVectorPtr tbl);
+  void computePartitionedFinalGroupby(CudfVectorPtr input);
   void computeSingleGroupbyIncrementally(CudfVectorPtr tbl);
 
   std::vector<column_index_t> groupingKeyInputChannels_;
@@ -275,6 +281,17 @@ class CudfGroupby : public CudfOperatorBase {
   TypePtr inputType_;
   RowTypePtr bufferedResultType_;
   CudfVectorPtr bufferedResult_;
+
+  // Only allocated on the opt-in regular final path. All partitions use the
+  // same stream so only one partition's merge needs working space at a time.
+  std::vector<CudfVectorPtr> finalPartitions_;
+  std::optional<cuda::stream_ref> finalPartitionStream_;
+  size_t nextFinalPartition_{0};
+
+  uint64_t partialPreflushBytes_{0};
+  // If a preflush is needed, getOutput emits the old state before aggregating
+  // this batch. Backpressure prevents another input until it is processed.
+  CudfVectorPtr pendingPartialInput_;
 
   std::vector<std::unique_ptr<StreamingGroupbyAggregator>>
       streamingGroupbyAggregators_;
