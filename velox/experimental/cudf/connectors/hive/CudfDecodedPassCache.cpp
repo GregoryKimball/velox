@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 
+#include <cudf/utilities/error.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
@@ -28,6 +29,7 @@
 #include <iterator>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -36,6 +38,7 @@ namespace {
 
 constexpr size_t kMaxEntries = 4096;
 constexpr size_t kMaxEvictionsPerAllocation = 8;
+constexpr size_t kPackStagingBytes = 16 << 20;
 
 // Distinguish a soft admission refusal from the hard cache budget or CUDA OOM.
 struct CachePressure {};
@@ -218,18 +221,53 @@ struct CudfDecodedPassCache::Pressure {
 struct CudfDecodedPassCache::Impl {
   using Entry = Pressure::Entry;
 
-  Impl(size_t maxBytes, int device, std::shared_ptr<Pressure> pressure)
+  Impl(
+      size_t maxBytes,
+      int device,
+      bool compress,
+      std::shared_ptr<Pressure> pressure)
       : maxBytes(maxBytes),
         device(device),
+        compress(compress),
         pressure(std::move(pressure)),
         resource(std::make_shared<Pressure::Resource>(
             rmm::mr::limiting_resource_adaptor{
                 rmm::mr::cuda_memory_resource{},
-                maxBytes})) {
+                maxBytes})),
+        workspace(rmm::mr::cuda_memory_resource{}) {
     if (this->pressure->highBytes != 0) {
       *resource = Pressure::AccountingResource{
           std::move(*resource), this->pressure, /*isCache=*/true};
+      workspace = Pressure::AccountingResource{
+          std::move(workspace), this->pressure, /*isCache=*/true};
     }
+  }
+
+  cudf::packed_columns prepareCompressed(
+      cudf::table_view table,
+      cuda::stream_ref stream,
+      InsertStats& stats) {
+    // The upper-bound destination and pack scratch share the pressure
+    // watermark with the query and the cache, but are not resident entries.
+    namespace cx = cudf::experimental;
+    const auto temp = rmm::device_async_resource_ref{workspace};
+    const cudf::memory_resources resources{temp, temp};
+    const auto plan = cx::prepare_pack(
+        table,
+        {cx::pack_compression::automatic, kPackStagingBytes},
+        stream,
+        resources);
+    const auto sizes = plan.sizes();
+    auto staging =
+        std::make_unique<rmm::device_buffer>(sizes.payload_bytes, stream, temp);
+    auto result = cx::pack_into(
+        plan,
+        {static_cast<uint8_t*>(staging->data()), staging->size()},
+        resources);
+    stats = {result.payload_bytes, sizes.uncompressed_payload_bytes};
+    return {
+        std::make_unique<std::vector<uint8_t>>(std::move(result.metadata)),
+        std::move(staging)};
   }
 
   void detachLocked(
@@ -257,10 +295,12 @@ struct CudfDecodedPassCache::Impl {
 
   const size_t maxBytes;
   const int device;
+  const bool compress;
   const std::shared_ptr<Pressure> pressure;
   // The synchronous upstream frees before the limiter returns its charge;
   // no deferred frees or managed/host overflow beyond the hard cache budget.
   const std::shared_ptr<Pressure::Resource> resource;
+  Pressure::Resource workspace;
   std::list<Entry> lru;
   std::unordered_map<std::string, std::list<Entry>::iterator> index;
 };
@@ -311,14 +351,17 @@ CudfDecodedPassCache::Worker& CudfDecodedPassCache::worker() {
 CudfDecodedPassCache::CudfDecodedPassCache(
     size_t maxBytes,
     int device,
+    bool compress,
     std::shared_ptr<Pressure> pressure)
-    : impl_(std::make_unique<Impl>(maxBytes, device, std::move(pressure))) {}
+    : impl_(
+          std::make_unique<Impl>(maxBytes, device, compress, std::move(pressure))) {}
 
 CudfDecodedPassCache::~CudfDecodedPassCache() = default;
 
 std::shared_ptr<CudfDecodedPassCache> CudfDecodedPassCache::get(
     size_t maxBytes,
-    int device) {
+    int device,
+    bool compress) {
   if (maxBytes == 0) {
     return nullptr;
   }
@@ -330,12 +373,14 @@ std::shared_ptr<CudfDecodedPassCache> CudfDecodedPassCache::get(
     }
     auto pressure =
         state.pressure ? state.pressure : std::make_shared<Pressure>(0);
-    state.cache.reset(new CudfDecodedPassCache(maxBytes, device, pressure));
+    state.cache.reset(
+        new CudfDecodedPassCache(maxBytes, device, compress, pressure));
     std::lock_guard pressureLock(pressure->mutex);
     pressure->cache = state.cache;
   }
   if (state.cache->impl_->maxBytes != maxBytes ||
-      state.cache->impl_->device != device) {
+      state.cache->impl_->device != device ||
+      state.cache->impl_->compress != compress) {
     return nullptr;
   }
   return state.cache;
@@ -421,11 +466,15 @@ bool CudfDecodedPassCache::insert(
     std::string key,
     cudf::table const& table,
     cuda::stream_ref stream,
-    size_t& evictions) {
-  if (table.num_rows() == 0 || table.alloc_size() > impl_->maxBytes) {
+    size_t& evictions,
+    InsertStats* stats) {
+  if (table.num_rows() == 0 ||
+      (!impl_->compress && table.alloc_size() > impl_->maxBytes)) {
     return false;
   }
   Hit entry;
+  InsertStats measured;
+  std::optional<cudf::packed_columns> staged;
   for (size_t attempt = 0;; ++attempt) {
     {
       std::lock_guard lock(impl_->pressure->mutex);
@@ -433,15 +482,53 @@ bool CudfDecodedPassCache::insert(
         return false;
       }
     }
+    if (impl_->compress && !staged) {
+      try {
+        staged = impl_->prepareCompressed(table.view(), stream, measured);
+      } catch (const CachePressure&) {
+        return false;
+      } catch (const rmm::out_of_memory&) {
+        if (stats) {
+          stats->packAllocationFailed = true;
+        }
+        return false; // Skip this fill rather than retrying scratch allocations.
+      } catch (const cudf::fatal_cuda_error&) {
+        throw;
+      } catch (const cudf::cuda_error& error) {
+        if (error.error_code() != cudaErrorMemoryAllocation) {
+          throw;
+        }
+        // CUB's temporary allocation can surface as a cuDF CUDA error.
+        // The scan has already decoded the result; simply skip admission.
+        stream.sync();
+        if (stats) {
+          stats->packAllocationFailed = true;
+        }
+        return false;
+      }
+      if (measured.payloadBytes == 0 ||
+          measured.payloadBytes > impl_->maxBytes) {
+        return false;
+      }
+    }
     try {
       const auto mr = rmm::device_async_resource_ref{*impl_->resource};
-      auto packed =
-          cudf::pack(table.view(), stream, cudf::memory_resources{mr, mr});
+      auto packed = staged
+          ? cudf::packed_columns{
+                // Keep a right-sized allocation: resize() retains capacity.
+                std::make_unique<std::vector<uint8_t>>(*staged->metadata),
+                std::make_unique<rmm::device_buffer>(
+                    staged->gpu_data->data(),
+                    measured.payloadBytes,
+                    stream,
+                    mr)}
+          : cudf::pack(table.view(), stream, cudf::memory_resources{mr, mr});
       if (packed.gpu_data->size() == 0) {
         return false;
       }
       // This becomes visible to callers on other streams.
       stream.sync();
+      staged.reset();
       entry =
           Hit(new cudf::packed_columns(std::move(packed)),
               [resource = impl_->resource](const cudf::packed_columns* data) {
@@ -488,6 +575,9 @@ bool CudfDecodedPassCache::insert(
     throw;
   }
   entry.reset(); // The LRU owns it now; normal allocations can reclaim it.
+  if (stats) {
+    *stats = measured;
+  }
   return true;
 }
 

@@ -37,8 +37,15 @@ class CudfDecodedPassCache {
     size_t evictedBytes;
   };
 
-  // One budget/device per worker. Conflicting catalog budgets are safe misses.
-  static std::shared_ptr<CudfDecodedPassCache> get(size_t maxBytes, int device);
+  struct InsertStats {
+    size_t payloadBytes{0};
+    size_t uncompressedBytes{0};
+    bool packAllocationFailed{false};
+  };
+
+  // One cache per worker. Conflicting catalog configurations are safe misses.
+  static std::shared_ptr<CudfDecodedPassCache>
+  get(size_t maxBytes, int device, bool compress = false);
 
   // Install once at worker startup, before allocating from the query resource.
   // Both compute and output must use this resource in the guarded profile.
@@ -60,7 +67,8 @@ class CudfDecodedPassCache {
       std::string key,
       cudf::table const& table,
       cuda::stream_ref stream,
-      size_t& evictions);
+      size_t& evictions,
+      InsertStats* stats = nullptr);
 
  private:
   struct Pressure;
@@ -70,6 +78,7 @@ class CudfDecodedPassCache {
   explicit CudfDecodedPassCache(
       size_t maxBytes,
       int device,
+      bool compress,
       std::shared_ptr<Pressure> pressure);
 
   struct Impl;

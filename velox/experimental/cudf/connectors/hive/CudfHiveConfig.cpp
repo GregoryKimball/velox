@@ -60,6 +60,7 @@ CudfHiveConfig::CudfHiveConfig(std::shared_ptr<const config::ConfigBase> config)
   VELOX_USER_CHECK_GE(
       maxBytes, 0, "{} must not be negative", kDecodedCacheMaxBytes);
   decodedCacheMaxBytes_ = maxBytes;
+  decodedCacheCompress_ = config_->get<bool>(kDecodedCacheCompress, false);
   folly::split(
       ',',
       config_->get<std::string>(kDecodedCacheImmutablePrefixes, ""),

@@ -651,6 +651,40 @@ TEST_F(TableScanTest, decodedDeviceCacheCapIncludesPinnedHits) {
   EXPECT_TRUE(cache->contains("second"));
 }
 
+TEST_F(TableScanTest, decodedDeviceCacheCompressedPackRoundTrip) {
+  using cudf_velox::connector::hive::CudfDecodedPassCache;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto input = makeNamedRowVector(
+      "k", makeFlatVector<int64_t>(1 << 17, [](auto row) { return row / 128; }));
+  auto table =
+      with_arrow::toCudfTable(input, pool_.get(), stream, get_output_mr());
+  int device = -1;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  auto cache = CudfDecodedPassCache::get(8 << 20, device, /*compress=*/true);
+  ASSERT_NE(cache, nullptr);
+  EXPECT_EQ(CudfDecodedPassCache::get(8 << 20, device), nullptr);
+  CudfDecodedPassCache::InsertStats stats;
+  size_t evictions = 0;
+  ASSERT_TRUE(cache->insert("first", *table, stream, evictions, &stats));
+  ASSERT_GT(stats.payloadBytes, 0);
+  EXPECT_LE(stats.payloadBytes, stats.uncompressedBytes);
+  auto hit = cache->find("first");
+  ASSERT_NE(hit, nullptr);
+  EXPECT_EQ(hit->gpu_data->capacity(), stats.payloadBytes);
+  auto restored = cudf::experimental::materialize(
+      {*hit->metadata,
+       {static_cast<const uint8_t*>(hit->gpu_data->data()),
+        hit->gpu_data->size()}},
+      stream,
+      withTempMr(get_output_mr()));
+  auto actual = with_arrow::toVeloxColumn(
+      restored->view(), pool_.get(), input->rowType(), stream, get_temp_mr());
+  stream.sync();
+  hit.reset();
+  EXPECT_TRUE(cache->eraseIfIdle("first"));
+  facebook::velox::test::assertEqualVectors(input, actual);
+}
+
 TEST_P(TableScanTestParameterized, ignoreMissingFiles) {
   using cudf_velox::connector::hive::CudfHiveConfig;
   using hive::HiveConfig;

@@ -560,10 +560,7 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
       cacheKey = decodedCacheKeyForCurrentPass();
       if (auto hit = decodedCache_->find(cacheKey)) {
         std::unique_ptr<cudf::table> table;
-        try {
-          table = std::make_unique<cudf::table>(
-              cudf::unpack(*hit), stream_, withTempMr(outputMr));
-        } catch (const rmm::out_of_memory&) {
+        const auto abandonRestore = [&] {
           // A partial copy can still be using the packed data. Wait before
           // dropping its pin, then allow the original path to retry.
           stream_.sync();
@@ -572,6 +569,29 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
             recordDecodedCacheStat("cudfDecodedCacheEvictedPasses");
           }
           recordDecodedCacheStat("cudfDecodedCacheRestoreFailures");
+        };
+        try {
+          if (cudfHiveConfig_->decodedCacheCompress()) {
+            table = cudf::experimental::materialize(
+                {*hit->metadata,
+                 {static_cast<const uint8_t*>(hit->gpu_data->data()),
+                  hit->gpu_data->size()}},
+                stream_,
+                cudf::memory_resources{outputMr, outputMr});
+          } else {
+            table = std::make_unique<cudf::table>(
+                cudf::unpack(*hit), stream_, withTempMr(outputMr));
+          }
+        } catch (const rmm::out_of_memory&) {
+          abandonRestore();
+        } catch (const cudf::fatal_cuda_error&) {
+          throw;
+        } catch (const cudf::cuda_error& error) {
+          if (!cudfHiveConfig_->decodedCacheCompress() ||
+              error.error_code() != cudaErrorMemoryAllocation) {
+            throw;
+          }
+          abandonRestore();
         }
         if (table) {
           // The owning result can outlive the split and move to another
@@ -616,11 +636,21 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
       recordDecodedCacheStat("cudfDecodedCacheRejectedMultiBatchPasses");
     } else {
       size_t evictions = 0;
+      CudfDecodedPassCache::InsertStats stats;
       const bool inserted = decodedCache_->insert(
-          std::move(cacheKey), *table, stream_, evictions);
+          std::move(cacheKey), *table, stream_, evictions, &stats);
       recordDecodedCacheStat(
           inserted ? "cudfDecodedCacheInsertedPasses"
                    : "cudfDecodedCacheRejectedAdmissions");
+      if (inserted && stats.uncompressedBytes > 0) {
+        recordDecodedCacheStat(
+            "cudfDecodedCachePackedBytes", stats.payloadBytes);
+        recordDecodedCacheStat(
+            "cudfDecodedCacheUncompressedBytes", stats.uncompressedBytes);
+      }
+      if (stats.packAllocationFailed) {
+        recordDecodedCacheStat("cudfDecodedCachePackAllocationFailures");
+      }
       if (evictions > 0) {
         recordDecodedCacheStat("cudfDecodedCacheEvictedPasses", evictions);
       }
@@ -1159,7 +1189,8 @@ void CudfSplitReader::prepareDecodedCache() {
 
   int device = -1;
   CUDF_CUDA_TRY(cudaGetDevice(&device));
-  decodedCache_ = CudfDecodedPassCache::get(maxBytes, device);
+  decodedCache_ = CudfDecodedPassCache::get(
+      maxBytes, device, cudfHiveConfig_->decodedCacheCompress());
   if (!decodedCache_) {
     recordDecodedCacheStat("cudfDecodedCacheRejectedBudget");
     return;

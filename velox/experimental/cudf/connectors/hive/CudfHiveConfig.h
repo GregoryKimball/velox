@@ -103,6 +103,8 @@ class CudfHiveConfig {
   // the cache; parquet.immutable-files (writer policy) does not opt it in.
   static constexpr const char* kDecodedCacheMaxBytes =
       "cudf.hive.decoded-cache-max-bytes";
+  static constexpr const char* kDecodedCacheCompress =
+      "cudf.hive.decoded-cache-compress";
   static constexpr const char* kDecodedCacheImmutablePrefixes =
       "cudf.hive.decoded-cache-immutable-prefixes";
 
@@ -179,6 +181,10 @@ class CudfHiveConfig {
     return decodedCacheMaxBytes_;
   }
 
+  bool decodedCacheCompress() const {
+    return decodedCacheCompress_;
+  }
+
   bool isDecodedCacheImmutablePath(std::string_view path) const;
 
   bool immutableFiles() const;
@@ -195,6 +201,7 @@ class CudfHiveConfig {
  private:
   std::shared_ptr<const config::ConfigBase> config_;
   size_t decodedCacheMaxBytes_{0};
+  bool decodedCacheCompress_{false};
   std::vector<std::string> decodedCacheImmutablePrefixes_;
 };
 } // namespace facebook::velox::cudf_velox::connector::hive
