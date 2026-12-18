@@ -29,6 +29,47 @@ TEST(ConfigTest, batchConcatThresholdDefaults) {
   EXPECT_FALSE(config.batchSizeMinBytes);
 }
 
+TEST(ConfigTest, groupbyMemoryControls) {
+  CudfConfig config;
+  EXPECT_EQ(config.finalGroupbyPartitions, 1);
+  EXPECT_EQ(config.partialGroupbyPreflushBytes, 0);
+  config.initialize(
+      {{CudfConfig::kCudfFinalGroupbyPartitions, "8"},
+       {CudfConfig::kCudfPartialGroupbyPreflushBytes, "67108864"}});
+  EXPECT_EQ(config.finalGroupbyPartitions, 8);
+  EXPECT_EQ(config.partialGroupbyPreflushBytes, 67'108'864);
+
+  for (const auto* invalid : {"0", "65", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize({{CudfConfig::kCudfFinalGroupbyPartitions, invalid}}),
+        "cudf.final_groupby_partitions must be an integer in [1, 64]");
+  }
+  for (const auto* invalid : {"-1", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize(
+            {{CudfConfig::kCudfPartialGroupbyPreflushBytes, invalid}}),
+        "cudf.partial_groupby_preflush_bytes must be a non-negative integer");
+  }
+}
+
+TEST(ConfigTest, finalGroupbyHostSpill) {
+  CudfConfig config;
+  EXPECT_EQ(config.finalGroupbySpillBytes, 0);
+  EXPECT_EQ(config.finalGroupbySpillHostLimitBytes, 1LL << 30);
+  config.initialize(
+      {{CudfConfig::kCudfFinalGroupbySpillBytes, "67108864"},
+       {CudfConfig::kCudfFinalGroupbySpillHostLimitBytes, "536870912"}});
+  EXPECT_EQ(config.finalGroupbySpillBytes, 67'108'864);
+  EXPECT_EQ(config.finalGroupbySpillHostLimitBytes, 536'870'912);
+  VELOX_ASSERT_USER_THROW(
+      config.initialize({{CudfConfig::kCudfFinalGroupbySpillBytes, "-1"}}),
+      "cudf.final_groupby_spill_bytes must be an integer >= 0");
+  VELOX_ASSERT_USER_THROW(
+      config.initialize(
+          {{CudfConfig::kCudfFinalGroupbySpillHostLimitBytes, "0"}}),
+      "cudf.final_groupby_spill_host_limit_bytes must be an integer >= 1");
+}
+
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},

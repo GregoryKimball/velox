@@ -68,6 +68,15 @@ struct CudfConfig {
       "cudf.streaming_groupby_enabled"};
   static constexpr const char* kCudfStreamingGroupbyCapacityMultiplier{
       "cudf.streaming_groupby_capacity_multiplier"};
+  static constexpr const char* kCudfFinalGroupbyPartitions{
+      "cudf.final_groupby_partitions"};
+  static constexpr const char* kCudfFinalGroupbySpillBytes{
+      "cudf.final_groupby_spill_bytes"};
+  static constexpr const char* kCudfFinalGroupbySpillHostLimitBytes{
+      "cudf.final_groupby_spill_host_limit_bytes"};
+  static constexpr const char* kCudfPartialGroupbyPreflushBytes{
+      "cudf.partial_groupby_preflush_bytes"};
+  static constexpr int32_t kMaxFinalGroupbyPartitions{64};
   static constexpr const char* kCudfTimestampUnit{"cudf.timestamp_unit"};
   static constexpr const char* kUcxExchange{"cudf.exchange"};
   static constexpr const char* kUcxxErrorHandling{"ucxx.error_handling"};
@@ -217,6 +226,22 @@ struct CudfConfig {
   /// Multiplier used to derive streaming_groupby's initial logical capacity
   /// from the first batch and to grow capacity when it is exhausted.
   double streamingGroupbyCapacityMultiplier{2.0};
+
+  /// Fixed hash partitions for eligible final groupbys. 1 keeps the normal
+  /// path (including streaming_groupby if configured). Query-overridable.
+  int32_t finalGroupbyPartitions{1};
+
+  /// Retained device bytes across an operator's final partitions that trigger
+  /// host spill. 0 disables spill. Only applies to partitioned final groupby.
+  int64_t finalGroupbySpillBytes{0};
+
+  /// Per-operator cap on packed host spill data and metadata.
+  int64_t finalGroupbySpillHostLimitBytes{1LL << 30};
+
+  /// Flush retained partial state before processing a batch when their
+  /// estimated combined bytes cross this threshold. 0 disables the preflush.
+  /// Query-overridable; independent of the existing post-merge flush limit.
+  int64_t partialGroupbyPreflushBytes{0};
 
   /// Minimum rows to accumulate before GPU-side concatenation (default 100k).
   /// Applies when batchSizeMinBytes is unset, and always to zero-column

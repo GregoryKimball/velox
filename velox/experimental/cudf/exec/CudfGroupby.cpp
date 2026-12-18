@@ -36,17 +36,24 @@
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
+#include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/lists/count_elements.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/partitioning.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/structs/structs_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
+
+#include <rmm/device_buffer.hpp>
 
 #include <cuda/std/numeric>
+#include <cuda_runtime_api.h>
 
 #include <folly/ScopeGuard.h>
 
@@ -834,15 +841,25 @@ struct GroupbyMeanAggregator : GroupbyAggregator {
       case core::AggregationNode::Step::kFinal: {
         // In intermediate and final aggregation, the previously computed sum
         // and count are in the child columns of the input column.
+        const auto state = tbl.column(inputIndex);
+        const auto child = [&](int32_t index) {
+          const auto column = state.child(index);
+          // A hash partition is a slice of the routed input table. Even the
+          // first slice (offset zero) may be shorter than the child.
+          return state.offset() == 0 && state.size() == column.size()
+              ? column
+              : cudf::structs_column_view{state}.get_sliced_child(
+                    index, stream);
+        };
         auto& request = requests.emplace_back();
         sumIdx_ = requests.size() - 1;
-        request.values = tbl.column(inputIndex).child(0);
+        request.values = child(0);
         request.aggregations.push_back(
             cudf::make_sum_aggregation<cudf::groupby_aggregation>());
 
         auto& request2 = requests.emplace_back();
         countIdx_ = requests.size() - 1;
-        request2.values = tbl.column(inputIndex).child(1);
+        request2.values = child(1);
         // The counts are already computed in partial aggregation, so we just
         // need to sum them up again.
         request2.aggregations.push_back(
@@ -2032,10 +2049,65 @@ void CudfGroupby::initialize() {
     }
   }
 
-  streamingGroupbyEnabled_ = initializeStreamingGroupby(
-      inputRowSchema,
-      aggregationInput.constants,
-      aggregationInput.maskChannels);
+  const auto& config = CudfConfig::getInstance();
+  if (incrementalAggregationEnabled_ &&
+      aggregationNode_->step() == core::AggregationNode::Step::kFinal) {
+    const auto numPartitions = queryConfig.get<int32_t>(
+        CudfConfig::kCudfFinalGroupbyPartitions, config.finalGroupbyPartitions);
+    VELOX_USER_CHECK(
+        numPartitions >= 1 &&
+            numPartitions <= CudfConfig::kMaxFinalGroupbyPartitions,
+        "{} must be in [1, {}]",
+        CudfConfig::kCudfFinalGroupbyPartitions,
+        CudfConfig::kMaxFinalGroupbyPartitions);
+    // Nested keys can hash differently depending on whether the batch has
+    // nulls (NVIDIA/cudf#11283); never route them across final-state
+    // partitions.
+    if (numPartitions > 1 && !groupingKeyOutputChannels_.empty() &&
+        std::all_of(
+            aggregationNode_->groupingKeys().begin(),
+            aggregationNode_->groupingKeys().end(),
+            [](const auto& key) { return key->type()->isPrimitiveType(); })) {
+      finalPartitions_.resize(numPartitions);
+      const auto spillBytes = queryConfig.get<int64_t>(
+          CudfConfig::kCudfFinalGroupbySpillBytes,
+          config.finalGroupbySpillBytes);
+      VELOX_USER_CHECK_GE(
+          spillBytes,
+          0,
+          "{} must be non-negative",
+          CudfConfig::kCudfFinalGroupbySpillBytes);
+      finalSpillThresholdBytes_ = spillBytes;
+      if (spillBytes > 0) {
+        const auto hostLimit = queryConfig.get<int64_t>(
+            CudfConfig::kCudfFinalGroupbySpillHostLimitBytes,
+            config.finalGroupbySpillHostLimitBytes);
+        VELOX_USER_CHECK_GT(
+            hostLimit,
+            0,
+            "{} must be positive",
+            CudfConfig::kCudfFinalGroupbySpillHostLimitBytes);
+        finalSpillHostLimitBytes_ = hostLimit;
+      }
+    }
+  }
+  if (incrementalAggregationEnabled_ && isPartialOutput_) {
+    const auto bytes = queryConfig.get<int64_t>(
+        CudfConfig::kCudfPartialGroupbyPreflushBytes,
+        config.partialGroupbyPreflushBytes);
+    VELOX_USER_CHECK_GE(
+        bytes,
+        0,
+        "{} must be non-negative",
+        CudfConfig::kCudfPartialGroupbyPreflushBytes);
+    partialPreflushBytes_ = bytes;
+  }
+  if (finalPartitions_.empty()) {
+    streamingGroupbyEnabled_ = initializeStreamingGroupby(
+        inputRowSchema,
+        aggregationInput.constants,
+        aggregationInput.maskChannels);
+  }
 
   // Check that aggregate result type match the output type.
   // TODO: This is output schema validation. In velox CPU, it's done using
@@ -2066,6 +2138,9 @@ void CudfGroupby::computePartialGroupbyIncrementally(CudfVectorPtr tbl) {
       bufferedResultType_,
       inputTableStream,
       get_output_mr());
+  if (!groupbyOnInput) {
+    return;
+  }
 
   // If we already have partial output, concatenate the new results with it.
   if (bufferedResult_) {
@@ -2156,6 +2231,252 @@ void CudfGroupby::computeFinalGroupbyIncrementally(CudfVectorPtr tbl) {
   bufferedResult_ = compactedOutput;
 }
 
+void CudfGroupby::computePartitionedFinalGroupby(CudfVectorPtr input) {
+  const auto stream = input->stream();
+  auto [routed, offsets] = cudf::hash_partition(
+      input->getTableView().select(
+          aggregationInputChannels_.begin(), aggregationInputChannels_.end()),
+      std::vector<cudf::size_type>(
+          groupingKeyOutputChannels_.begin(), groupingKeyOutputChannels_.end()),
+      static_cast<cudf::size_type>(finalPartitions_.size()),
+      cudf::hash_id::HASH_MURMUR3,
+      // Do not correlate the buckets with upstream exchange partitions.
+      cudf::DEFAULT_HASH_SEED ^ 0x85ebca6bU,
+      stream,
+      tempMrs());
+  input.reset(); // The routing copy is enqueued on the producer stream.
+  VELOX_CHECK_EQ(offsets.size(), finalPartitions_.size() + 1);
+  offsets.erase(offsets.begin());
+  offsets.pop_back();
+  auto slices = cudf::split(routed->view(), offsets, stream);
+
+  if (!finalPartitionStream_) {
+    auto lockedStats = stats_.wlock();
+    lockedStats->addRuntimeStat(
+        std::string{kFinalGroupbyPartitionsStat},
+        RuntimeCounter(finalPartitions_.size()));
+  } else if (finalPartitionStream_->get() != stream.get()) {
+    cudf::detail::join_streams(
+        std::vector<cuda::stream_ref>{*finalPartitionStream_}, stream);
+  }
+  // The latest stream transitively waits for all older writes to the state.
+  finalPartitionStream_ = stream;
+  for (size_t i = 0; i < slices.size(); ++i) {
+    if (finalSpillThresholdBytes_ > 0 && operatorCtx_->task()->isCancelled()) {
+      return;
+    }
+    auto slice = slices[i];
+    if (slice.num_rows() == 0) {
+      continue;
+    }
+    auto& state = finalPartitions_[i].state;
+    std::unique_ptr<cudf::table> joined;
+    if (state) {
+      // Already ordered after the old state stream. Rebind the old state's
+      // deallocation before enqueueing reads, including on the failure path.
+      VELOX_CHECK(state->rebindStream(stream));
+      joined = cudf::concatenate(
+          std::vector<cudf::table_view>{state->getTableView(), slice},
+          stream,
+          tempMrs());
+      if (finalSpillThresholdBytes_ > 0) {
+        finalRetainedBytes_ -= state->estimateFlatSize();
+      }
+      state.reset();
+      slice = joined->view();
+    }
+    state = doGroupByAggregation(
+        slice,
+        groupingKeyOutputChannels_,
+        intermediateAggregators_,
+        bufferedResultType_,
+        stream,
+        get_output_mr());
+    if (finalSpillThresholdBytes_ > 0 && state) {
+      // The merge no longer needs the concatenate temporary. Drop it before
+      // allocating workspace for the spill.
+      joined.reset();
+      finalRetainedBytes_ += state->estimateFlatSize();
+      while (finalRetainedBytes_ >= finalSpillThresholdBytes_) {
+        if (!spillLargestFinalPartition(stream)) {
+          return; // Task cancelled; close will release both kinds of state.
+        }
+      }
+    }
+  }
+}
+
+bool CudfGroupby::spillLargestFinalPartition(cuda::stream_ref stream) {
+  const auto* task = operatorCtx_->task().get();
+  if (task->isCancelled()) {
+    return false;
+  }
+  const auto retainedBytes = [](const FinalPartition& partition) {
+    return partition.state ? partition.state->estimateFlatSize() : 0;
+  };
+  auto& partition = *std::max_element(
+      finalPartitions_.begin(),
+      finalPartitions_.end(),
+      [&](const auto& lhs, const auto& rhs) {
+        return retainedBytes(lhs) < retainedBytes(rhs);
+      });
+  auto& state = partition.state;
+  VELOX_CHECK_NOT_NULL(state);
+  VELOX_CHECK(state->rebindStream(stream));
+  const auto rows = partition.spilledRows + state->size();
+  VELOX_USER_CHECK_LE(
+      rows,
+      static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()),
+      "cuDF final groupby spill exceeds the row limit for one partition");
+
+  // Avoid a second device allocation as large as the state being evicted.
+  constexpr size_t kBounceBytes = 4 << 20;
+  auto packer = cudf::chunked_pack::create(
+      state->getTableView(), kBounceBytes, stream, get_temp_mr());
+  const auto dataBytes = packer->get_total_contiguous_size();
+  auto metadata = packer->build_metadata();
+  VELOX_CHECK_NOT_NULL(metadata);
+  const auto metadataBytes = metadata->size();
+  const auto remaining = finalSpillHostLimitBytes_ - finalSpilledHostBytes_;
+  VELOX_USER_CHECK(
+      metadataBytes <= remaining && dataBytes <= remaining - metadataBytes,
+      "cuDF final groupby spill exceeded its per-operator host limit ({}={}): "
+      "{} bytes retained, {} payload bytes and {} metadata bytes requested",
+      CudfConfig::kCudfFinalGroupbySpillHostLimitBytes,
+      finalSpillHostLimitBytes_,
+      finalSpilledHostBytes_,
+      dataBytes,
+      metadataBytes);
+  const auto bytes = dataBytes + metadataBytes;
+  auto host = AlignedBuffer::allocateExact<uint8_t>(bytes, pool());
+  auto* dst = host->asMutable<uint8_t>();
+  std::copy(metadata->begin(), metadata->end(), dst);
+
+  if (dataBytes > 0) {
+    rmm::device_buffer bounce(kBounceBytes, stream, get_temp_mr());
+    const cudf::device_span<uint8_t> staging{
+        static_cast<uint8_t*>(bounce.data()), bounce.size()};
+    // Also fence on cancellation and on exceptions after enqueuing a copy.
+    auto fence = folly::makeGuard(
+        [&] { static_cast<void>(cudaStreamSynchronize(stream.get())); });
+    size_t offset = 0;
+    while (packer->has_next()) {
+      if (task->isCancelled()) {
+        return false;
+      }
+      const auto copied = packer->next(staging);
+      VELOX_CHECK_LE(copied, dataBytes - offset);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          dst + metadataBytes + offset,
+          bounce.data(),
+          copied,
+          cudaMemcpyDeviceToHost,
+          stream.get()));
+      offset += copied;
+    }
+    VELOX_CHECK_EQ(offset, dataBytes);
+    stream.sync();
+    fence.dismiss();
+  }
+
+  partition.spilledRuns.push_back({std::move(host), metadataBytes});
+  partition.spilledRows = rows;
+  finalSpilledHostBytes_ += bytes;
+  finalRetainedBytes_ -= state->estimateFlatSize();
+  state.reset();
+  auto lockedStats = stats_.wlock();
+  lockedStats->addRuntimeStat(
+      std::string{kFinalGroupbySpilledRunsStat}, RuntimeCounter(1));
+  lockedStats->addRuntimeStat(
+      std::string{kFinalGroupbySpilledBytesStat},
+      RuntimeCounter(bytes, RuntimeCounter::Unit::kBytes));
+  return true;
+}
+
+CudfVectorPtr CudfGroupby::restoreFinalPartition(size_t index) {
+  auto& partition = finalPartitions_[index];
+  auto& state = partition.state;
+  if (partition.spilledRuns.empty()) {
+    if (finalSpillThresholdBytes_ > 0 && state) {
+      finalRetainedBytes_ -= state->estimateFlatSize();
+    }
+    return std::move(state);
+  }
+  const auto rows = partition.spilledRows + (state ? state->size() : 0);
+  VELOX_USER_CHECK_LE(
+      rows,
+      static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()),
+      "cuDF final groupby spill exceeds the row limit for one partition");
+
+  auto stream = *finalPartitionStream_;
+  const auto* task = operatorCtx_->task().get();
+  std::vector<rmm::device_buffer> deviceRuns;
+  std::vector<cudf::table_view> views;
+  deviceRuns.reserve(partition.spilledRuns.size());
+  views.reserve(partition.spilledRuns.size() + (state ? 1 : 0));
+  auto fence = folly::makeGuard(
+      [&] { static_cast<void>(cudaStreamSynchronize(stream.get())); });
+  for (const auto& run : partition.spilledRuns) {
+    if (task->isCancelled()) {
+      return nullptr;
+    }
+    const auto* src = run.bytes->as<uint8_t>();
+    const auto dataBytes = run.bytes->size() - run.metadataBytes;
+    auto& device = deviceRuns.emplace_back(dataBytes, stream, get_temp_mr());
+    if (dataBytes > 0) {
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          device.data(),
+          src + run.metadataBytes,
+          dataBytes,
+          cudaMemcpyHostToDevice,
+          stream.get()));
+    }
+    views.push_back(
+        cudf::unpack(src, static_cast<const uint8_t*>(device.data())));
+  }
+  // Host buffers must remain live until their copies have finished.
+  stream.sync();
+  fence.dismiss();
+  for (const auto& run : partition.spilledRuns) {
+    finalSpilledHostBytes_ -= run.bytes->size();
+  }
+  partition.spilledRuns.clear();
+  partition.spilledRows = 0;
+  if (task->isCancelled()) {
+    return nullptr;
+  }
+  if (state) {
+    VELOX_CHECK(state->rebindStream(stream));
+    views.push_back(state->getTableView());
+  }
+
+  // Replay each run once and merge all the states for this partition in one
+  // groupby. In particular, do not repeatedly merge a growing replay result.
+  if (views.size() == 1) {
+    auto table = std::make_unique<cudf::table>(
+        views.front(), stream, withTempMr(get_output_mr()));
+    return std::make_shared<CudfVector>(
+        pool(),
+        bufferedResultType_,
+        table->num_rows(),
+        std::move(table),
+        stream);
+  }
+  auto joined = cudf::concatenate(views, stream, tempMrs());
+  if (state) {
+    finalRetainedBytes_ -= state->estimateFlatSize();
+  }
+  state.reset();
+  deviceRuns.clear();
+  return doGroupByAggregation(
+      joined->view(),
+      groupingKeyOutputChannels_,
+      intermediateAggregators_,
+      bufferedResultType_,
+      stream,
+      get_output_mr());
+}
+
 void CudfGroupby::computeSingleGroupbyIncrementally(CudfVectorPtr tbl) {
   auto inputTableStream = tbl->stream();
   auto permutedInputView = tbl->getTableView().select(
@@ -2198,10 +2519,27 @@ void CudfGroupby::doAddInput(RowVectorPtr input) {
   if (input->size() == 0) {
     return;
   }
-  numInputRows_ += input->size();
 
-  auto cudfInput = std::dynamic_pointer_cast<cudf_velox::CudfVector>(input);
+  auto cudfInput =
+      std::dynamic_pointer_cast<cudf_velox::CudfVector>(std::move(input));
   VELOX_CHECK_NOT_NULL(cudfInput);
+
+  if (partialPreflushBytes_ > 0 && bufferedResult_) {
+    const auto retainedBytes = bufferedResult_->estimateFlatSize();
+    if (retainedBytes >= partialPreflushBytes_ ||
+        cudfInput->estimateFlatSize() >=
+            partialPreflushBytes_ - retainedBytes) {
+      VELOX_CHECK_NULL(pendingPartialInput_);
+      pendingPartialInput_ = std::move(cudfInput);
+      return;
+    }
+  }
+
+  numInputRows_ += cudfInput->size();
+  if (!finalPartitions_.empty()) {
+    computePartitionedFinalGroupby(std::move(cudfInput));
+    return;
+  }
 
   if (streamingGroupbyEnabled_) {
     computeFinalGroupbyStreaming(std::move(cudfInput));
@@ -2288,8 +2626,8 @@ CudfVectorPtr CudfGroupby::doGroupByAggregation(
 }
 
 CudfVectorPtr CudfGroupby::finalizeGroupedStates(
+    CudfVectorPtr bufferedResult,
     std::vector<std::unique_ptr<GroupbyAggregator>>& aggregators) {
-  auto bufferedResult = std::move(bufferedResult_);
   const auto stream = bufferedResult->stream();
   const auto numRows = bufferedResult->size();
   auto columns = bufferedResult->release()->release();
@@ -2336,6 +2674,18 @@ CudfVectorPtr CudfGroupby::releaseAndResetBufferedResult() {
 RowVectorPtr CudfGroupby::doGetOutput() {
   // Handle partial streaming groupby.
   if (isPartialOutput_ && incrementalAggregationEnabled_) {
+    if (pendingPartialInput_) {
+      if (bufferedResult_) {
+        {
+          auto lockedStats = stats_.wlock();
+          lockedStats->addRuntimeStat(
+              std::string{kPartialGroupbyPreflushesStat}, RuntimeCounter(1));
+        }
+        return releaseAndResetBufferedResult();
+      }
+      numInputRows_ += pendingPartialInput_->size();
+      computePartialGroupbyIncrementally(std::move(pendingPartialInput_));
+    }
     if (bufferedResult_ &&
         bufferedResult_->estimateFlatSize() >
             maxPartialAggregationMemoryUsage_) {
@@ -2346,10 +2696,8 @@ RowVectorPtr CudfGroupby::doGetOutput() {
       // and there's more batches to come.
       return nullptr;
     }
-    if (!bufferedResult_ && finished_) {
-      return nullptr;
-    }
-    return releaseAndResetBufferedResult();
+    finished_ = true;
+    return bufferedResult_ ? releaseAndResetBufferedResult() : nullptr;
   }
 
   if (finished_) {
@@ -2367,6 +2715,18 @@ RowVectorPtr CudfGroupby::doGetOutput() {
     return finalizeStreamingGroupby();
   }
 
+  if (!finalPartitions_.empty()) {
+    while (nextFinalPartition_ < finalPartitions_.size() &&
+           !operatorCtx_->task()->isCancelled()) {
+      auto state = restoreFinalPartition(nextFinalPartition_++);
+      if (state) {
+        return finalizeGroupedStates(std::move(state), aggregators_);
+      }
+    }
+    finished_ = true;
+    return nullptr;
+  }
+
   // Streaming finalization: single step uses finalAggregators_ to convert
   // intermediate results to final output; final step uses aggregators_.
   // At this point isPartialOutput_ is false (handled above) and noMoreInput_
@@ -2377,7 +2737,7 @@ RowVectorPtr CudfGroupby::doGetOutput() {
       return nullptr;
     }
     auto& aggs = isSingleStep_ ? finalAggregators_ : aggregators_;
-    return finalizeGroupedStates(aggs);
+    return finalizeGroupedStates(std::move(bufferedResult_), aggs);
   }
 
   if (inputs_.empty() && !noMoreInput_) {
@@ -2412,7 +2772,8 @@ RowVectorPtr CudfGroupby::doGetOutput() {
 
 void CudfGroupby::doNoMoreInput() {
   Operator::noMoreInput();
-  if (isPartialOutput_ && inputs_.empty()) {
+  if (isPartialOutput_ && inputs_.empty() && !bufferedResult_ &&
+      !pendingPartialInput_) {
     finished_ = true;
   }
 }
@@ -2429,6 +2790,11 @@ void CudfGroupby::doClose() {
   streamingGroupbyCapacity_ = 0;
   streamingGroupbyAggregators_.clear();
   inputs_.clear();
+  finalPartitions_.clear();
+  finalPartitionStream_.reset();
+  finalRetainedBytes_ = 0;
+  finalSpilledHostBytes_ = 0;
+  pendingPartialInput_.reset();
   bufferedResult_.reset();
   aggregators_.clear();
   intermediateAggregators_.clear();

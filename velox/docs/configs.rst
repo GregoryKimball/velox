@@ -1800,6 +1800,22 @@ Note: These configurations are experimental and subject to change.
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
+   * - cudf.final_groupby_partitions
+     - integer
+     - 1
+     - Fixed hash partition count (1–64) for regular incremental ``CudfGroupbyFINAL`` with primitive keys. With more than one partition, this path takes precedence over ``cudf.streaming_groupby_enabled`` for eligible operators. Each batch is hash-routed once, partitions are merged serially, and final output is emitted one partition at a time. Groups remain on device unless final groupby spill is configured. This reduces per-merge working space, but routing needs a copy of the input and skewed partitions may still grow large. Query config can override the worker default. Reports ``finalGroupbyPartitions`` when used.
+   * - cudf.final_groupby_spill_bytes
+     - integer
+     - 0
+     - Retained-state threshold in bytes per partitioned ``CudfGroupbyFINAL`` operator (requires ``cudf.final_groupby_partitions > 1`` on an eligible node). At or above the threshold after a merge, the largest resident partitions spill runs of intermediate states to pageable host memory. At output, each spilled run is restored once, and duplicate keys are merged within a partition before finalization. Zero disables spill. This is not a device-memory limit: routing and a single input merge still need working space; output replay must fit one partition's runs, concatenation and groupby working space. No recursive repartitioning is performed. Reports ``finalGroupbySpilledRuns`` and ``finalGroupbySpilledBytes``. Query config can override the worker default.
+   * - cudf.final_groupby_spill_host_limit_bytes
+     - integer
+     - 1073741824
+     - Positive cap on packed host payload and metadata retained by each spilling operator instance (not per worker). Host allocations are also charged to the operator's Velox memory pool. Exceeding the cap fails the query explicitly. Query config can override the worker default.
+   * - cudf.partial_groupby_preflush_bytes
+     - integer
+     - 0
+     - For incremental partial and intermediate ``CudfGroupby``, emit retained state before aggregating the next batch when its estimated device bytes plus the input's estimated bytes reach this threshold. Zero disables it. This is not a hard memory limit and does not change the existing post-aggregation flush threshold. More frequent flushing can increase downstream traffic. Query config can override the worker default. Reports ``partialGroupbyPreflushes`` when used.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
