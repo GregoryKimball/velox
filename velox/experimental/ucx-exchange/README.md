@@ -4,6 +4,14 @@ The UCX Exchange is a replacement for the inter-worker velox exchange that happe
 
 The velox UCX exchange implements all the necessary components to efficiently transfer cudf-vectors between tasks. At the core is a UCXX based transfer that directly copies the raw vector data from GPU memory to GPU memory.
 
+## Receive queue backpressure
+
+`cudf.ucx_receive_queue_bytes` is a non-negative byte threshold per UCX exchange client (one receive queue shared by the task pipeline's consumers and upstream sources). It defaults to `0`, which keeps count-only backpressure. A query can override the worker default, including setting it back to `0`. This setting is independent of the standard exchange buffer budget, UCX sender chunking, and receiver decode lookahead.
+
+With a positive threshold, sources stop starting new receives when queued packed GPU payload bytes (compressed size when compression is used) reach the threshold, or the queue exceeds 32 pages. Paused sources are rescheduled when the queue is at 16 pages or fewer and its bytes are below the threshold.
+
+This is a soft cap, not a GPU allocation limit. The next page's size is unknown at admission, so an oversized page can still make progress, and receives or intra-node pulls already started (up to one per upstream source) can finish and push the queue further over the threshold. Metadata, sender buffers, and any data already dequeued for decode or consumption are not counted. `ucxExchangeClient.receiveQueuePeakBytes` reports peak queued packed bytes, and `ucxExchangeClient.receiveStalls` counts times sources went dormant for either the page or byte threshold.
+
 ## Prerequisites
 
 The UCX exchange needs a system UCX built with CUDA support. On CentOS, `VELOX_ENABLE_CUDF=ON scripts/setup-centos-adapters.sh` installs UCX after CUDA, together with the other adapter dependencies. To install only CUDA and UCX, run `scripts/setup-centos-adapters.sh install_cuda install_ucx`.

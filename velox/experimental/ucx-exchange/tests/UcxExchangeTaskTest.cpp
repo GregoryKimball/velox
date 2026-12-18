@@ -20,6 +20,7 @@
 // LocalPlanner, so both operators are resolved from the transport registries.
 
 #include <cudf/utilities/memory_resource.hpp>
+#include <folly/ScopeGuard.h>
 #include <folly/Synchronized.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <gmock/gmock.h>
@@ -46,6 +47,7 @@
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/exec/tests/utils/QueryAssertions.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
@@ -60,7 +62,10 @@ namespace facebook::velox::ucx_exchange {
 
 // Each case registers cuDF, and with it both UCX transports, for its own
 // duration, through CudfRegistration.
-class UcxExchangeTaskTest : public UcxExchangeTestBase {};
+class UcxExchangeTaskTest : public UcxExchangeTestBase {
+ protected:
+  void taskShuffleOverUcx(bool pressureMode);
+};
 
 namespace {
 
@@ -482,9 +487,23 @@ std::vector<RowVectorPtr> runTaskShuffle(
 // It is the non-merge control for mergeExchangeOverUcxIsGloballyOrdered: the
 // producers are the same, so if only the merge case fails, the merge expansion
 // is at fault.
-TEST_F(UcxExchangeTaskTest, taskShuffleOverUcx) {
+void UcxExchangeTaskTest::taskShuffleOverUcx(bool pressureMode) {
   registerSerdes();
   const auto taskPrefix = getUniqueTaskPrefix();
+
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousChunkBytes = config.ucxPressureChunkBytes;
+  const auto previousCompression = config.exchangeCompression;
+  SCOPE_EXIT {
+    config.ucxPressureChunkBytes = previousChunkBytes;
+    config.exchangeCompression = previousCompression;
+  };
+  if (pressureMode) {
+    config.ucxPressureChunkBytes = 512;
+#if __has_include(<cudf/fused_for.hpp>)
+    config.exchangeCompression = "fused-for";
+#endif
+  }
 
   // registerCudf() is what seeds both transport registries, so it is a
   // prerequisite of the Task-level path and not just of the merge case.
@@ -549,6 +568,19 @@ TEST_F(UcxExchangeTaskTest, taskShuffleOverUcx) {
   const auto boundaries = planNodeBoundariesOf(consumerStats.pipelineStats[0]);
   ASSERT_FALSE(boundaries.empty());
   EXPECT_EQ(boundaries[0], core::PlanNode::Boundary::kBoth);
+  if (pressureMode) {
+    EXPECT_GT(
+        consumerStats.pipelineStats[0].operatorStats[0].inputVectors,
+        kNumProducers);
+  }
+}
+
+TEST_F(UcxExchangeTaskTest, taskShuffleOverUcx) {
+  taskShuffleOverUcx(false);
+}
+
+TEST_F(UcxExchangeTaskTest, pressureChunkedTaskShuffleOverUcx) {
+  taskShuffleOverUcx(true);
 }
 
 // A fragment whose output layout is empty ships rows that carry no columns --

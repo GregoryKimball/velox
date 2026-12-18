@@ -18,6 +18,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/core/QueryConfig.h"
 
 #include <gtest/gtest.h>
 
@@ -99,6 +100,40 @@ TEST(ConfigTest, windowRankFilterEnabled) {
   EXPECT_TRUE(config.windowRankFilterEnabled);
   config.initialize({{CudfConfig::kCudfWindowRankFilterEnabled, "false"}});
   EXPECT_FALSE(config.windowRankFilterEnabled);
+}
+
+TEST(ConfigTest, ucxDecodeAheadOverride) {
+  CudfConfig config;
+  const core::QueryConfig defaults{{}};
+  EXPECT_TRUE(config.ucxDecodeAheadForQuery(defaults));
+  config.initialize({{CudfConfig::kUcxPressureChunkBytes, "67108864"}});
+  EXPECT_FALSE(config.ucxDecodeAheadForQuery(defaults));
+  config.initialize({{CudfConfig::kUcxDecodeAhead, "true"}});
+  EXPECT_TRUE(config.ucxDecodeAheadForQuery(defaults));
+  const core::QueryConfig noLookahead{{
+      {CudfConfig::kUcxPressureChunkBytes, "0"},
+      {CudfConfig::kUcxDecodeAhead, "false"},
+  }};
+  EXPECT_FALSE(config.ucxDecodeAheadForQuery(noLookahead));
+}
+
+TEST(ConfigTest, ucxReceiveQueueBytesOverride) {
+  CudfConfig config;
+  const core::QueryConfig defaults{{}};
+  EXPECT_EQ(config.ucxReceiveQueueBytesForQuery(defaults), 0);
+  config.initialize({{CudfConfig::kUcxReceiveQueueBytes, "67108864"}});
+  EXPECT_EQ(config.ucxReceiveQueueBytesForQuery(defaults), 67'108'864);
+  const core::QueryConfig disabled{{{CudfConfig::kUcxReceiveQueueBytes, "0"}}};
+  EXPECT_EQ(config.ucxReceiveQueueBytesForQuery(disabled), 0);
+  EXPECT_TRUE(config.ucxDecodeAheadForQuery(defaults));
+
+  const core::QueryConfig negative{{{CudfConfig::kUcxReceiveQueueBytes, "-1"}}};
+  VELOX_ASSERT_USER_THROW(
+      config.ucxReceiveQueueBytesForQuery(negative),
+      "cudf.ucx_receive_queue_bytes must be non-negative");
+  VELOX_ASSERT_USER_THROW(
+      config.initialize({{CudfConfig::kUcxReceiveQueueBytes, "-1"}}),
+      "cudf.ucx_receive_queue_bytes must be non-negative");
 }
 
 TEST(ConfigTest, cudfConfig) {

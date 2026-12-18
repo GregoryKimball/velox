@@ -34,15 +34,20 @@
 #include <future>
 #include <memory>
 #include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/core/QueryConfig.h"
+#include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/tests/SinkDriverMock.h"
 #include "velox/experimental/ucx-exchange/tests/SourceDriverMock.h"
@@ -154,8 +159,7 @@ INSTANTIATE_TEST_SUITE_P(
     ExchangeTestParamsPrinter());
 
 // size() and empty() read a counter maintained under the queue's mutex rather
-// than the deque, so that the Communicator progress thread can poll the depth
-// lock-free. Covers that the counter stays in step with every mutation.
+// than the deque. Covers that the counter stays in step with every mutation.
 TEST(UcxExchangeQueueTest, sizeTracksQueuedTables) {
   UcxExchangeQueue queue{/*numberOfConsumers=*/1};
   std::vector<ContinuePromise> promises;
@@ -189,6 +193,27 @@ TEST(UcxExchangeQueueTest, sizeTracksQueuedTables) {
   queue.setError("Producer failed");
   EXPECT_EQ(queue.size(), 0);
   EXPECT_TRUE(queue.empty());
+}
+
+TEST(UcxExchangeQueueTest, defaultReceiveCountHysteresis) {
+  UcxExchangeQueue queue{/*numberOfConsumers=*/1};
+  std::lock_guard<std::mutex> l(queue.mutex());
+  std::vector<ContinuePromise> promises;
+  for (int i = 0; i < 32; ++i) {
+    queue.enqueueLocked(std::make_unique<PackedTableWithStream>(), promises);
+  }
+  EXPECT_FALSE(queue.shouldPauseReceiveLocked(/*paused=*/false));
+  queue.enqueueLocked(std::make_unique<PackedTableWithStream>(), promises);
+  EXPECT_TRUE(queue.shouldPauseReceiveLocked(/*paused=*/false));
+
+  bool atEnd = false;
+  while (queue.size() > 17) {
+    ASSERT_NE(queue.dequeueLocked(0, &atEnd, nullptr, nullptr), nullptr);
+  }
+  EXPECT_FALSE(queue.shouldPauseReceiveLocked(/*paused=*/false));
+  EXPECT_TRUE(queue.shouldPauseReceiveLocked(/*paused=*/true));
+  ASSERT_NE(queue.dequeueLocked(0, &atEnd, nullptr, nullptr), nullptr);
+  EXPECT_FALSE(queue.shouldPauseReceiveLocked(/*paused=*/true));
 }
 
 // A consumer that only checks for a table, with no future, registers no wakeup.
@@ -998,6 +1023,221 @@ TEST_F(UcxExchangeFocusedTest, compressedExchangeRoundTrip) {
       EXPECT_TRUE(sink->dataIsValid());
       queueManager()->removeTask(srcTaskId);
     }
+  }
+}
+
+TEST_F(UcxExchangeFocusedTest, receiveQueueByteBackpressure) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousIntraNode = config.intraNodeExchange;
+  registerUcxTransports();
+  SCOPE_EXIT {
+    unregisterUcxTransports();
+    config.intraNodeExchange = previousIntraNode;
+  };
+  const auto transport =
+      ExchangeTransportRegistry::tryGet(std::string(TransportKind::kUcx));
+  ASSERT_NE(transport, nullptr);
+  const auto rowType = ROW({"c0"}, {INTEGER()});
+  const auto stream = cudf::get_default_stream();
+  constexpr vector_size_t kSmallRows = 128;
+  constexpr vector_size_t kLargeRows = 20'000;
+  const auto smallTable = makeTable(kSmallRows, rowType, stream);
+  const auto largeTable = makeTable(kLargeRows, rowType, stream);
+
+  for (const bool intraNode : {false, true}) {
+    SCOPED_TRACE(intraNode);
+    config.intraNodeExchange = intraNode;
+    for (const auto& [useLimit, cancel] :
+         {std::pair{false, false},
+          std::pair{true, false},
+          std::pair{true, true}}) {
+      SCOPED_TRACE(useLimit);
+      SCOPED_TRACE(cancel);
+      const auto srcTaskId = getUniqueTaskPrefix() + "receivePressure";
+      auto srcTask = createSourceTask(srcTaskId, pool_, rowType);
+      queueManager()->initializeTask(
+          srcTask,
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          /*numDestinations=*/1,
+          /*numDrivers=*/1,
+          /*transportOptions=*/"");
+      SCOPE_EXIT {
+        queueManager()->removeTask(srcTaskId);
+      };
+
+      const auto send = [&](const cudf::table& table) {
+        auto page = std::make_unique<cudf::packed_columns>(
+            cudf::pack(table.view(), stream));
+        const auto bytes = page->gpu_data->size();
+        stream.sync();
+        queueManager()->enqueue(
+            srcTaskId, 0, std::move(page), table.num_rows());
+        return bytes;
+      };
+      const auto smallBytes = send(*smallTable);
+      ASSERT_GT(smallBytes, 0);
+      ASSERT_EQ(send(*smallTable), smallBytes);
+      size_t largeBytes = 0;
+      if (!cancel) {
+        largeBytes = send(*largeTable);
+        ASSERT_GT(largeBytes, 2 * smallBytes);
+        ASSERT_EQ(send(*smallTable), smallBytes);
+        queueManager()->noMoreData(srcTaskId);
+      }
+
+      std::unordered_map<std::string, std::string> settings;
+      if (useLimit) {
+        settings.emplace(
+            cudf_velox::CudfConfig::kUcxReceiveQueueBytes,
+            std::to_string(2 * smallBytes));
+      }
+      const QueryConfig queryConfig{std::move(settings)};
+      auto client =
+          std::dynamic_pointer_cast<UcxExchangeClient>(transport->makeClient(
+              {.taskId = srcTaskId + "Sink",
+               .destination = 0,
+               .numberOfConsumers = 1,
+               .maxExchangeBufferSize = 1, // Not used by UCX.
+               .minExchangeOutputBatchBytes = 0,
+               .pool = pool_.get(),
+               .executor = nullptr,
+               .queryConfig = queryConfig}));
+      ASSERT_NE(client, nullptr);
+      client->addRemoteTaskId(
+          std::dynamic_pointer_cast<exec::RemoteConnectorSplit>(
+              remoteSplit(srcTaskId, 0).connectorSplit)
+              ->taskId);
+      client->noMoreRemoteTasks();
+
+      const auto stalls = [&] {
+        return client->stats().at("ucxExchangeClient.receiveStalls").sum;
+      };
+      const auto await = [](auto ready) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return ready();
+      };
+      const auto read = [&](vector_size_t rows, size_t bytes) {
+        for (;;) {
+          bool atEnd = false;
+          ContinueFuture future = ContinueFuture::makeEmpty();
+          auto page = client->next(0, &atEnd, &future);
+          ASSERT_FALSE(atEnd);
+          if (page) {
+            EXPECT_EQ(page->numRows, rows);
+            EXPECT_EQ(page->gpuDataSize(), bytes);
+            return;
+          }
+          std::move(future).get(std::chrono::seconds(10));
+        }
+      };
+
+      if (useLimit) {
+        ASSERT_TRUE(await([&] { return stalls() >= 1; }));
+        EXPECT_EQ(client->queue()->size(), 2);
+        if (cancel) {
+          // Closing must clean up a source that isn't in the work queue.
+          client->close();
+          EXPECT_TRUE(client->queue()->empty());
+          bool atEnd = false;
+          EXPECT_EQ(client->next(0, &atEnd, nullptr), nullptr);
+          EXPECT_TRUE(atEnd);
+          continue;
+        }
+        read(kSmallRows, smallBytes);
+        // A page bigger than the limit is admitted after the queue drains
+        // below the threshold, even with one other page still in the queue.
+        ASSERT_TRUE(await([&] { return stalls() >= 2; }));
+        EXPECT_EQ(client->queue()->size(), 2);
+      } else {
+        ASSERT_TRUE(await([&] { return client->queue()->size() == 4; }));
+        read(kSmallRows, smallBytes);
+      }
+      read(kSmallRows, smallBytes);
+      read(kLargeRows, largeBytes);
+      read(kSmallRows, smallBytes);
+
+      bool atEnd = false;
+      ContinueFuture end = ContinueFuture::makeEmpty();
+      EXPECT_EQ(client->next(0, &atEnd, &end), nullptr);
+      if (!atEnd) {
+        std::move(end).get(std::chrono::seconds(10));
+        EXPECT_EQ(client->next(0, &atEnd, nullptr), nullptr);
+      }
+      EXPECT_TRUE(atEnd);
+      EXPECT_EQ(stalls(), useLimit ? 2 : 0);
+      EXPECT_EQ(
+          client->stats().at("ucxExchangeClient.receiveQueuePeakBytes").max,
+          largeBytes + (useLimit ? 1 : 3) * smallBytes);
+    }
+  }
+}
+
+TEST_F(UcxExchangeFocusedTest, pressureModeDoesNotDecodeAheadOrWaitForRelease) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousChunkBytes = config.ucxPressureChunkBytes;
+  const auto previousCompression = config.exchangeCompression;
+  SCOPE_EXIT {
+    config.ucxPressureChunkBytes = previousChunkBytes;
+    config.exchangeCompression = previousCompression;
+  };
+
+  config.exchangeCompression = "none";
+#if __has_include(<cudf/fused_for.hpp>)
+  config.exchangeCompression = "fused-for";
+#endif
+  const auto compression = parseExchangeCompression(config.exchangeCompression);
+  const auto rowType = UcxTestData::kTestRowType;
+  const auto stream = cudf::get_default_stream();
+  constexpr vector_size_t kRows = 1'024;
+
+  for (bool pressureMode : {false, true}) {
+    SCOPED_TRACE(pressureMode);
+    config.ucxPressureChunkBytes = pressureMode ? 64L * 1024 * 1024 : 0;
+    core::PlanNodeId exchangeNodeId;
+    auto sinkTask = createExchangeTask(
+        getUniqueTaskPrefix() + "pressure", rowType, 0, exchangeNodeId);
+    auto client = std::make_shared<UcxExchangeClient>(sinkTask->taskId(), 0, 1);
+    const auto queue = client->queue();
+    auto table = makeTable(kRows, rowType, stream);
+    {
+      std::lock_guard<std::mutex> lock(queue->mutex());
+      queue->addSourceLocked();
+      std::vector<ContinuePromise> promises;
+      for (int i = 0; i < 2; ++i) {
+        auto packed = packExchangePayload(
+            table->view(), compression, stream, cudf_velox::get_output_mr());
+        queue->enqueueLocked(
+            std::make_unique<PackedTableWithStream>(
+                std::move(packed.packed), stream, kRows),
+            promises);
+      }
+      queue->enqueueLocked(nullptr, promises);
+      ASSERT_TRUE(promises.empty());
+    }
+    stream.sync();
+    client->noMoreRemoteTasks();
+    sinkTask->noMoreSplits(exchangeNodeId);
+    DriverCtx driverCtx(sinkTask, 0, 0, kUngroupedGroupId, 0);
+    UcxExchange exchange(
+        0, &driverCtx, sinkTask->planFragment().planNode, client);
+    ContinueFuture future;
+
+    ASSERT_EQ(exchange.isBlocked(&future), BlockingReason::kNotBlocked);
+    const auto first = exchange.getOutput();
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->size(), kRows);
+    EXPECT_EQ(queue->size(), pressureMode ? 1 : 0);
+
+    ASSERT_EQ(exchange.isBlocked(&future), BlockingReason::kNotBlocked);
+    const auto second = exchange.getOutput();
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->size(), kRows);
+    ASSERT_EQ(exchange.isBlocked(&future), BlockingReason::kNotBlocked);
+    EXPECT_TRUE(exchange.isFinished()); // Both output allocations still live.
   }
 }
 

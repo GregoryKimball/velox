@@ -76,11 +76,15 @@ void registerUcxTransports() {
             // 'context.executor' and the byte-based
             // 'context.maxExchangeBufferSize' /
             // 'context.minExchangeOutputBatchBytes' have no meaning here.
-            // UcxExchangeClient bounds its queue by the number of packed
-            // tables instead.
+            // UCX uses packed table counts and its own optional GPU byte
+            // threshold for the receive queue.
             checkCudfEnabledForUcx(context.queryConfig);
             return std::make_shared<UcxExchangeClient>(
-                context.taskId, context.destination, context.numberOfConsumers);
+                context.taskId,
+                context.destination,
+                context.numberOfConsumers,
+                cudf_velox::CudfConfig::getInstance()
+                    .ucxReceiveQueueBytesForQuery(context.queryConfig));
           },
           [](int32_t operatorId,
              exec::DriverCtx* ctx,

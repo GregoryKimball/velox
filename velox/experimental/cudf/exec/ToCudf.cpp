@@ -565,6 +565,32 @@ CudfConfig& CudfConfig::getInstance() {
   return instance;
 }
 
+int64_t CudfConfig::ucxPressureChunkBytesForQuery(
+    const core::QueryConfig& config) {
+  const auto bytes = config.get<int64_t>(
+      kUcxPressureChunkBytes, getInstance().ucxPressureChunkBytes);
+  VELOX_USER_CHECK_GE(
+      bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
+  return bytes;
+}
+
+int64_t CudfConfig::ucxReceiveQueueBytesForQuery(
+    const core::QueryConfig& config) const {
+  const auto bytes =
+      config.get<int64_t>(kUcxReceiveQueueBytes, ucxReceiveQueueBytes);
+  VELOX_USER_CHECK_GE(
+      bytes, 0, "{} must be non-negative", kUcxReceiveQueueBytes);
+  return bytes;
+}
+
+bool CudfConfig::ucxDecodeAheadForQuery(const core::QueryConfig& config) const {
+  return config.get<bool>(
+      kUcxDecodeAhead,
+      ucxDecodeAhead.value_or(
+          config.get<int64_t>(kUcxPressureChunkBytes, ucxPressureChunkBytes) ==
+          0));
+}
+
 void CudfConfig::initialize(
     std::unordered_map<std::string, std::string>&& config) {
   if (config.find(kCudfEnabled) != config.end()) {
@@ -734,6 +760,25 @@ void CudfConfig::initialize(
   if (config.find(kUcxPartitionedOutputBatchRows) != config.end()) {
     partitionedOutputBatchRows =
         folly::to<int64_t>(config[kUcxPartitionedOutputBatchRows]);
+  }
+  if (const auto it = config.find(kUcxPressureChunkBytes); it != config.end()) {
+    const auto bytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(
+        bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
+    ucxPressureChunkBytes = bytes;
+  }
+  if (const auto it = config.find(kUcxRetryUnpublishedOutput);
+      it != config.end()) {
+    ucxRetryUnpublishedOutput = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kUcxReceiveQueueBytes); it != config.end()) {
+    const auto bytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(
+        bytes, 0, "{} must be non-negative", kUcxReceiveQueueBytes);
+    ucxReceiveQueueBytes = bytes;
+  }
+  if (const auto it = config.find(kUcxDecodeAhead); it != config.end()) {
+    ucxDecodeAhead = folly::to<bool>(it->second);
   }
   if (config.find(kCudfKvikioCacheCopyThreads) != config.end()) {
     const auto threads =

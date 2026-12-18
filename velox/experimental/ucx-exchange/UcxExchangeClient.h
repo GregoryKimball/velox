@@ -41,10 +41,13 @@ class UcxExchangeClient : public exec::ExchangeClient {
   /// each split URL names the partition its source fetches.
   /// @param numberOfConsumers Number of UcxExchange operators sharing this
   /// client.
+  /// @param receiveQueueBytes Soft queued packed GPU byte threshold, or zero
+  /// to use only the page count.
   UcxExchangeClient(
       std::string taskId,
       int destination,
-      int32_t numberOfConsumers);
+      int32_t numberOfConsumers,
+      int64_t receiveQueueBytes = 0);
 
   ~UcxExchangeClient() override;
 
