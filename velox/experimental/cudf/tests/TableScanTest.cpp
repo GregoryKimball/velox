@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
@@ -466,6 +467,189 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
 
 class TableScanTestParameterized : public TableScanTest,
                                    public testing::WithParamInterface<bool> {};
+
+TEST_F(TableScanTest, decodedDeviceCacheV2ExactPassKey) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  const auto dir = TempDirectoryPath::create();
+  const auto path = dir->getPath() + "/dimension.parquet";
+  const auto input = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<std::string>({"a", "bb", "ccc"})});
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto table =
+      with_arrow::toCudfTable(input, pool_.get(), stream, get_output_mr());
+  auto metadata = cudf::io::table_input_metadata(table->view());
+  metadata.column_metadata[0].set_name("k");
+  metadata.column_metadata[1].set_name("v");
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info(path), table->view())
+          .metadata(metadata)
+          .write_v2_headers(true)
+          .build(),
+      stream);
+
+  const auto makeSplit = [&](bool cacheable) {
+    return hive::HiveConnectorSplitBuilder(path)
+        .connectorId(kCudfHiveConnectorId)
+        .fileFormat(dwio::common::FileFormat::PARQUET)
+        .cacheable(cacheable)
+        .build();
+  };
+  const auto run = [&](const RowVectorPtr& expected,
+                       std::optional<int64_t> lower,
+                       std::string passLimit = "134217728",
+                       std::string chunkLimit = "1073741824",
+                       bool cacheable = true) {
+    common::SubfieldFilters filters;
+    if (lower) {
+      filters.emplace(
+          common::Subfield("k"),
+          std::make_shared<common::BigintRange>(*lower, 3, false));
+    }
+    const auto plan =
+        PlanBuilder(pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .outputType(expected->rowType())
+            .tableHandle(makeTableHandle(
+                "dimension", input->rowType(), std::move(filters)))
+            .assignments(
+                HiveConnectorTestBase::allRegularColumns(expected->rowType()))
+            .endTableScan()
+            .planNode();
+    auto task = AssertQueryBuilder(plan)
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kUseBufferedInputSession,
+                        "false")
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kMaxPassReadLimitSession,
+                        passLimit)
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kMaxChunkReadLimitSession,
+                        chunkLimit)
+                    .split(makeSplit(cacheable))
+                    .assertResults(expected);
+    return toPlanStats(task->taskStats()).at(plan->id());
+  };
+  const auto count = [](const PlanNodeStats& stats, const char* name) {
+    const auto it = stats.customStats.find(name);
+    return it == stats.customStats.end() ? 0 : it->second.sum;
+  };
+  const char* hits = "cudfDecodedCacheHitPasses";
+  const char* misses = "cudfDecodedCacheMissPasses";
+  EXPECT_EQ(count(run(input, std::nullopt), misses), 0);
+
+  resetCudfHiveConnector(std::make_shared<const config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kDecodedCacheMaxBytes, "1048576"},
+          {CudfHiveConfig::kDecodedCacheImmutablePrefixes,
+           dir->getPath() + "/"}}));
+  const auto cold = run(input, std::nullopt);
+  EXPECT_EQ(count(cold, hits), 0);
+  EXPECT_EQ(count(cold, misses), 1);
+  EXPECT_EQ(count(cold, "cudfDecodedCacheInsertedPasses"), 1);
+  const auto warm = run(input, std::nullopt);
+  EXPECT_EQ(count(warm, hits), 1);
+  EXPECT_EQ(warm.outputRows, cold.outputRows);
+  EXPECT_EQ(warm.outputVectors, cold.outputVectors);
+
+  // A filter received after split preparation must be evaluated against the
+  // cached batch, not against the query that originally filled the cache.
+  {
+    const config::ConfigBase session{
+        {{CudfHiveConfig::kUseBufferedInputSession, "false"},
+         {CudfHiveConfig::kMaxPassReadLimitSession, "134217728"},
+         {CudfHiveConfig::kMaxChunkReadLimitSession, "1073741824"}}};
+    auto context = makeConnectorQueryCtx(&session);
+    const auto connector = ConnectorRegistry::tryGet(kCudfHiveConnectorId);
+    auto source = connector->createDataSource(
+        input->rowType(),
+        makeTableHandle("dimension", input->rowType()),
+        HiveConnectorTestBase::allRegularColumns(input->rowType()),
+        context.get());
+    source->addSplit(makeSplit(true));
+    source->addDynamicFilter(0, common::createBigintValues({1, 3}, false));
+    ContinueFuture future;
+    const auto next = source->next(1024, future);
+    ASSERT_TRUE(next.has_value());
+    const auto gpu = std::dynamic_pointer_cast<CudfVector>(*next);
+    ASSERT_NE(gpu, nullptr);
+    auto actual = with_arrow::toVeloxColumn(
+        gpu->getTableView(),
+        pool_.get(),
+        input->rowType(),
+        gpu->stream(),
+        get_temp_mr());
+    gpu->stream().sync();
+    const auto expected = makeRowVector(
+        {"k", "v"},
+        {makeFlatVector<int64_t>({1, 3}),
+         makeFlatVector<std::string>({"a", "ccc"})});
+    facebook::velox::test::assertEqualVectors(expected, actual);
+    EXPECT_EQ(source->getRuntimeStats().at(hits).sum, 1);
+    EXPECT_EQ(
+        source->getRuntimeStats().at("cudfDynamicFilterRowsRemoved").sum, 1);
+  }
+
+  // Same file and values, but a different projection order or read limits.
+  const auto reordered =
+      makeRowVector({"v", "k"}, {input->childAt(1), input->childAt(0)});
+  EXPECT_EQ(count(run(reordered, std::nullopt), misses), 1);
+  EXPECT_EQ(count(run(input, std::nullopt, "67108864"), misses), 1);
+  EXPECT_EQ(count(run(input, std::nullopt, "134217728", "524288"), misses), 1);
+  EXPECT_EQ(
+      count(run(input, std::nullopt, "0"), "cudfDecodedCacheRejectedScan"), 1);
+  EXPECT_EQ(
+      count(
+          run(input, std::nullopt, "134217728", "1073741824", false),
+          "cudfDecodedCacheRejectedPath"),
+      1);
+
+  // Both predicates select the same row group but return different rows.
+  const auto two = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int64_t>({2, 3}),
+       makeFlatVector<std::string>({"bb", "ccc"})});
+  const auto one = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int64_t>({3}), makeFlatVector<std::string>({"ccc"})});
+  EXPECT_EQ(count(run(two, 2), misses), 1);
+  EXPECT_EQ(count(run(one, 3), misses), 1);
+  EXPECT_EQ(count(run(two, 2), hits), 1);
+}
+
+TEST_F(TableScanTest, decodedDeviceCacheCapIncludesPinnedHits) {
+  using cudf_velox::connector::hive::CudfDecodedPassCache;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto input = makeNamedRowVector(
+      "k", makeFlatVector<int64_t>(300, [](auto row) { return row; }));
+  auto table =
+      with_arrow::toCudfTable(input, pool_.get(), stream, get_output_mr());
+  int device = -1;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  auto cache = CudfDecodedPassCache::get(4096, device);
+  ASSERT_NE(cache, nullptr);
+  EXPECT_EQ(CudfDecodedPassCache::get(8192, device), nullptr);
+  size_t evictions = 0;
+  ASSERT_TRUE(cache->insert("first", *table, stream, evictions));
+  auto readerOne = cache->find("first");
+  auto readerTwo = cache->find("first");
+  ASSERT_TRUE(readerOne && readerTwo);
+  EXPECT_FALSE(cache->insert("second", *table, stream, evictions));
+  readerOne.reset();
+  EXPECT_FALSE(cache->insert("second", *table, stream, evictions));
+  EXPECT_EQ(evictions, 0);
+  readerTwo.reset();
+  EXPECT_TRUE(cache->insert("second", *table, stream, evictions));
+  EXPECT_EQ(evictions, 1);
+  EXPECT_FALSE(cache->contains("first"));
+  EXPECT_TRUE(cache->contains("second"));
+}
 
 TEST_P(TableScanTestParameterized, ignoreMissingFiles) {
   using cudf_velox::connector::hive::CudfHiveConfig;

@@ -48,6 +48,8 @@ namespace facebook::velox::cudf_velox::connector::hive {
 
 using namespace facebook::velox::connector;
 
+class CudfDecodedPassCache;
+
 using CudfParquetReader =
     cudf::io::parquet::experimental::hybrid_scan_multifile;
 using CudfParquetReaderPtr = std::unique_ptr<CudfParquetReader>;
@@ -86,7 +88,9 @@ class CudfSplitReader : public NvtxHelper {
       const std::shared_ptr<io::IoStatistics>& ioStatistics,
       const std::shared_ptr<IoStats>& ioStats,
       const cudf::ast::expression* subfieldFilterAst,
-      const common::SubfieldFilters* dynamicFilters = nullptr);
+      const common::SubfieldFilters* dynamicFilters = nullptr,
+      bool allowDecodedPassCache = false,
+      std::optional<std::string> decodedCachePushdownKey = std::nullopt);
 
   virtual ~CudfSplitReader();
 
@@ -304,6 +308,12 @@ class CudfSplitReader : public NvtxHelper {
   // Wait for any reads of the current pass, then release its column chunk data.
   void releaseCurrentPassData();
 
+  void fetchCurrentPass();
+  void finishCurrentPass();
+  void prepareDecodedCache();
+  std::string decodedCacheKeyForCurrentPass() const;
+  void recordDecodedCacheStat(const char* name, int64_t value = 1);
+
   std::shared_ptr<CudfHiveConfig> cudfHiveConfig_;
   memory::MemoryPool* pool_;
   // The immutable integer bounds supplied when this reader was created.
@@ -325,6 +335,11 @@ class CudfSplitReader : public NvtxHelper {
   // Row group passes and byte fetch states.
   std::unique_ptr<RowGroupPassState> passState_;
   bool serializeIoRequests_{false};
+
+  const bool allowDecodedPassCache_;
+  const std::optional<std::string> decodedCachePushdownKey_;
+  std::shared_ptr<CudfDecodedPassCache> decodedCache_;
+  std::string decodedCacheSplitKey_;
 
   // Chunk and pass read limits resolved from the session when the reader is
   // created.

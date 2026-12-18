@@ -16,6 +16,7 @@
 
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
@@ -462,6 +463,16 @@ void registerCudf() {
     return;
   }
 
+  const auto& config = CudfConfig::getInstance();
+  const auto& mrMode = config.memoryResource;
+  const auto& outputMrMode = config.outputMemoryResource;
+  if (config.decodedCachePressureHighBytes != 0) {
+    VELOX_USER_CHECK(
+        mrMode == "async" && (outputMrMode.empty() || outputMrMode == "async"),
+        "{} requires async compute and output memory resources",
+        CudfConfig::kCudfDecodedCachePressureHighBytes);
+  }
+
   // Register operator adapters
   registerAllOperatorAdapters();
 
@@ -484,17 +495,20 @@ void registerCudf() {
   // only means something relative to the device it will live on.
   initializeGpuCapabilities(contextDevice);
 
-  const auto& config = CudfConfig::getInstance();
-  const auto& mrMode = config.memoryResource;
   auto base = cudf_velox::createMemoryResource(
       mrMode, config.memoryPercent, config.managedOverflowMaxBytes);
+  if (config.decodedCachePressureHighBytes != 0) {
+    // Both compute and output share this resource. Keep the guard outside
+    // the async allocator so reclamation finishes before its allocation call.
+    base = connector::hive::CudfDecodedPassCache::guardQueryResource(
+        std::move(base), config.decodedCachePressureHighBytes);
+  }
   // Wrap the device resource in a statistics adaptor so that
   // cudfAllocatedBytes() can report live device memory.
   statsMr_.emplace(std::move(base));
   mr_ = statsMr_.value();
   cudf::set_current_device_resource(mr_.value());
 
-  const auto& outputMrMode = config.outputMemoryResource;
   if (!outputMrMode.empty() && outputMrMode != mrMode) {
     outputStatsMr_.emplace(
         cudf_velox::createMemoryResource(
@@ -540,6 +554,7 @@ void unregisterCudf() {
   // Free the pinned buffers of copies from the async data cache to the GPU
   // while CUDA is still usable.
   connector::hive::freeCachingDataSourceBuffers();
+  connector::hive::CudfDecodedPassCache::clear();
   // Reset the any_resource copies before the adaptors they were copied from,
   // so that the wrapped upstream resources are released here.
   output_mr_.reset();
@@ -649,6 +664,15 @@ void CudfConfig::initialize(
         "{} must be a non-negative byte count",
         kCudfManagedOverflowMaxBytes);
     managedOverflowMaxBytes = limit.value();
+  }
+  if (auto it = config.find(kCudfDecodedCachePressureHighBytes);
+      it != config.end()) {
+    const auto limit = folly::tryTo<int64_t>(it->second);
+    VELOX_USER_CHECK(
+        limit.hasValue() && limit.value() >= 0,
+        "{} must be a non-negative byte count",
+        kCudfDecodedCachePressureHighBytes);
+    decodedCachePressureHighBytes = limit.value();
   }
   if (config.find(kCudfOutputMr) != config.end()) {
     outputMemoryResource = config[kCudfOutputMr];

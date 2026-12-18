@@ -16,6 +16,7 @@ add_library(
   velox_cudf_hive_connector
   BufferedInputDataSource.cpp
   CachingDataSource.cpp
+  CudfDecodedPassCache.cpp
   CudfHiveConfig.cpp
   CudfHiveConnector.cpp
   CudfHiveConnectorSplit.cpp

@@ -17,6 +17,7 @@
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/BufferedInputDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -48,11 +49,16 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+
+#include <rmm/error.hpp>
 
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 
+#include <fmt/ranges.h>
+#include <folly/json.h>
 #include <folly/lang/Bits.h>
 
 #include <algorithm>
@@ -272,7 +278,9 @@ CudfSplitReader::CudfSplitReader(
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
     const std::shared_ptr<IoStats>& ioStats,
     const cudf::ast::expression* subfieldFilterAst,
-    const common::SubfieldFilters* dynamicFilters)
+    const common::SubfieldFilters* dynamicFilters,
+    bool allowDecodedPassCache,
+    std::optional<std::string> decodedCachePushdownKey)
     : NvtxHelper(
           nvtx3::rgb{80, 171, 241},
           std::nullopt,
@@ -291,6 +299,8 @@ CudfSplitReader::CudfSplitReader(
           connectorQueryCtx->sessionProperties())),
       cudfHiveConfig_(cudfHiveConfig),
       pool_(connectorQueryCtx->memoryPool()),
+      allowDecodedPassCache_(allowDecodedPassCache),
+      decodedCachePushdownKey_(std::move(decodedCachePushdownKey)),
       baseReaderOpts_(pool_, nullptr),
       subfieldFilterAst_(subfieldFilterAst),
       pushdownFilterExpr_(subfieldFilterAst) {
@@ -370,6 +380,9 @@ void CudfSplitReader::prepareSplitInternal(
     VELOX_CHECK_NULL(
         pushdownFilter(),
         "A footer-derived row count cannot honor a pushed-down filter");
+    if (allowDecodedPassCache_ && cudfHiveConfig_->decodedCacheMaxBytes() > 0) {
+      recordDecodedCacheStat("cudfDecodedCacheRejectedScan");
+    }
     return;
   }
 
@@ -541,7 +554,39 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
     return std::nullopt;
   }
 
+  std::string cacheKey;
   if (not passState_->isChunkingSetup) {
+    if (decodedCache_) {
+      cacheKey = decodedCacheKeyForCurrentPass();
+      if (auto hit = decodedCache_->find(cacheKey)) {
+        std::unique_ptr<cudf::table> table;
+        try {
+          table = std::make_unique<cudf::table>(
+              cudf::unpack(*hit), stream_, withTempMr(outputMr));
+        } catch (const rmm::out_of_memory&) {
+          // A partial copy can still be using the packed data. Wait before
+          // dropping its pin, then allow the original path to retry.
+          stream_.sync();
+          hit.reset();
+          if (decodedCache_->eraseIfIdle(cacheKey)) {
+            recordDecodedCacheStat("cudfDecodedCacheEvictedPasses");
+          }
+          recordDecodedCacheStat("cudfDecodedCacheRestoreFailures");
+        }
+        if (table) {
+          // The owning result can outlive the split and move to another
+          // stream. Only this copy pins the cache entry.
+          stream_.sync();
+          recordDecodedCacheStat("cudfDecodedCacheHitPasses");
+          recordDecodedCacheStat("cudfDecodedCacheHitRows", table->num_rows());
+          hit.reset();
+          finishCurrentPass();
+          const auto numRows = table->num_rows();
+          return TableChunk{std::move(table), numRows};
+        }
+      }
+      recordDecodedCacheStat("cudfDecodedCacheMissPasses");
+    }
     setupChunkingForCurrentPass(outputMr);
     VELOX_CHECK(
         splitReader_->has_next_table_chunk(),
@@ -549,18 +594,12 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
   }
 
   auto tableWithMetadata = splitReader_->materialize_all_columns_chunk();
+  const bool lastChunk = !splitReader_->has_next_table_chunk();
 
   // This was the last chunk of the pass. Drop its fetch buffers and begin
   // I/O for the next pass while the caller consumes this table.
-  if (not splitReader_->has_next_table_chunk()) {
-    releaseCurrentPassData();
-    passState_->isChunkingSetup = false;
-    ++passState_->currentPass;
-    if (passState_->currentPass < passState_->passes.size()) {
-      startColumnChunkFetch();
-    } else {
-      passState_->passes.clear();
-    }
+  if (lastChunk) {
+    finishCurrentPass();
   }
 
   auto table = castDecimalColumnsToVeloxTypes(
@@ -570,10 +609,37 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
       stream_,
       outputMr);
   const auto numRows = table->num_rows();
+  if (!cacheKey.empty()) {
+    if (!lastChunk) {
+      // A complete pass must be observationally one batch. Never publish
+      // just the first chunk of a multi-batch pass.
+      recordDecodedCacheStat("cudfDecodedCacheRejectedMultiBatchPasses");
+    } else {
+      size_t evictions = 0;
+      const bool inserted = decodedCache_->insert(
+          std::move(cacheKey), *table, stream_, evictions);
+      recordDecodedCacheStat(
+          inserted ? "cudfDecodedCacheInsertedPasses"
+                   : "cudfDecodedCacheRejectedAdmissions");
+      if (evictions > 0) {
+        recordDecodedCacheStat("cudfDecodedCacheEvictedPasses", evictions);
+      }
+    }
+  }
   return TableChunk{std::move(table), numRows};
 }
 
 void CudfSplitReader::startColumnChunkFetch() {
+  if (decodedCache_ && passState_->currentPass < passState_->passes.size() &&
+      decodedCache_->contains(decodedCacheKeyForCurrentPass())) {
+    // Do not hold cache storage on behalf of preloaded/queued splits.
+    // A miss after eviction will fall through to fetchCurrentPass().
+    return;
+  }
+  fetchCurrentPass();
+}
+
+void CudfSplitReader::fetchCurrentPass() {
   // Return if there's no passes or if the fetch is already started or if
   // the chunking is already setup.
   if (passState_ == nullptr or
@@ -604,7 +670,7 @@ void CudfSplitReader::startColumnChunkFetch() {
 void CudfSplitReader::setupChunkingForCurrentPass(
     rmm::device_async_resource_ref mr) {
   // No-op when the fetch was already started while preparing the split.
-  startColumnChunkFetch();
+  fetchCurrentPass();
 
   // Wait for all reads of the pass to complete.
   passState_->fetch.wait();
@@ -627,12 +693,25 @@ void CudfSplitReader::releaseCurrentPassData() {
   passState_->fetch = {};
 }
 
+void CudfSplitReader::finishCurrentPass() {
+  releaseCurrentPassData();
+  passState_->isChunkingSetup = false;
+  ++passState_->currentPass;
+  if (passState_->currentPass < passState_->passes.size()) {
+    startColumnChunkFetch();
+  } else {
+    passState_->passes.clear();
+  }
+}
+
 void CudfSplitReader::resetSplit() {
   if (passState_ != nullptr) {
     releaseCurrentPassData();
   }
   splitReader_.reset();
   passState_.reset();
+  decodedCache_.reset();
+  decodedCacheSplitKey_.clear();
   dataSource_.reset();
   fileMetaDatas_.clear();
   pushdownFilterExpr_ = subfieldFilterAst_;
@@ -1040,6 +1119,90 @@ void CudfSplitReader::createCudfReader() {
 
   passState_ = std::make_unique<RowGroupPassState>();
   passState_->passes = selectRowGroupPasses();
+  prepareDecodedCache();
+}
+
+void CudfSplitReader::prepareDecodedCache() {
+  const auto maxBytes = cudfHiveConfig_->decodedCacheMaxBytes();
+  if (!allowDecodedPassCache_ || maxBytes == 0) {
+    return;
+  }
+  if (!split_->cacheable ||
+      !cudfHiveConfig_->isDecodedCacheImmutablePath(split_->filePath)) {
+    recordDecodedCacheStat("cudfDecodedCacheRejectedPath");
+    return;
+  }
+  const auto* session = connectorQueryCtx_->sessionProperties();
+  if (passReadLimit_ == 0 ||
+      cudfHiveConfig_->useBufferedInputSession(session) ||
+      (pushdownFilter() != nullptr && !decodedCachePushdownKey_) ||
+      hasSplitSpecificPushdownFilter_ || nativeTimestampType_ ||
+      prependRowIndex_) {
+    recordDecodedCacheStat("cudfDecodedCacheRejectedScan");
+    return;
+  }
+  if (passState_->passes.empty()) {
+    return;
+  }
+
+  auto columns = folly::dynamic::array();
+  for (size_t i = 0; i < readColumnNames_.size(); ++i) {
+    const auto& name = readColumnNames_[i];
+    const auto& type = readColumnTypes_[i];
+    if (!type->isPrimitiveType() || !tryVeloxToCudfDataType(type) ||
+        !fileColumnNames_.contains(name)) {
+      recordDecodedCacheStat("cudfDecodedCacheRejectedScan");
+      return;
+    }
+    columns.push_back(folly::dynamic::array(name, type->toString()));
+  }
+
+  int device = -1;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  decodedCache_ = CudfDecodedPassCache::get(maxBytes, device);
+  if (!decodedCache_) {
+    recordDecodedCacheStat("cudfDecodedCacheRejectedBudget");
+    return;
+  }
+
+  const auto modified = split_->infoColumns.find("$file_modified_time");
+  // The operator's immutable-prefix assertion is required even when the
+  // split supplies a size/mtime: neither is a reliable object version alone.
+  decodedCacheSplitKey_ = folly::toJson(folly::dynamic::array(
+      split_->connectorId,
+      split_->filePath,
+      std::to_string(split_->start),
+      std::to_string(split_->size()),
+      std::to_string(dataSource_->size()),
+      split_->properties && split_->properties->modificationTime
+          ? std::to_string(*split_->properties->modificationTime)
+          : std::string{},
+      modified != split_->infoColumns.end() ? modified->second : std::string{},
+      std::move(columns),
+      decodedCachePushdownKey_.value_or(""),
+      static_cast<int>(sessionTimestampType_.id()),
+      caseInsensitiveColumnNames_,
+      readAllFileColumns_,
+      cudfHiveConfig_->isUsePandasMetadataSession(session),
+      cudfHiveConfig_->isUseArrowSchemaSession(session),
+      cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(session),
+      std::to_string(chunkReadLimit_),
+      std::to_string(passReadLimit_)));
+}
+
+std::string CudfSplitReader::decodedCacheKeyForCurrentPass() const {
+  // The reader has exactly one source. Dynamic pruning only changes these
+  // ordered row-group IDs; dynamic row filtering still runs in the data
+  // source after replay, against the current filters.
+  const auto& groups = passState_->passes[passState_->currentPass];
+  VELOX_DCHECK_EQ(groups.size(), 1);
+  return fmt::format("{}|{}", decodedCacheSplitKey_, fmt::join(groups[0], ","));
+}
+
+void CudfSplitReader::recordDecodedCacheStat(const char* name, int64_t value) {
+  if (ioStats_) {
+    ioStats_->addCounter(name, RuntimeCounter(value));
+  }
 }
 
 void CudfSplitReader::setupPageIndexes() {

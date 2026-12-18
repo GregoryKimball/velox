@@ -37,6 +37,8 @@ struct CudfConfig {
   static constexpr const char* kCudfMemoryPercent{"cudf.memory_percent"};
   static constexpr const char* kCudfManagedOverflowMaxBytes{
       "cudf.managed_overflow_max_bytes"};
+  static constexpr const char* kCudfDecodedCachePressureHighBytes{
+      "cudf.decoded-cache-pressure-high-bytes"};
   static constexpr const char* kCudfFunctionNamePrefix{
       "cudf.function_name_prefix"};
   static constexpr const char* kCudfAstExpressionEnabled{
@@ -227,6 +229,10 @@ struct CudfConfig {
 
   /// Maximum outstanding managed allocation bytes per worker in tiered mode.
   uint64_t managedOverflowMaxBytes{0};
+
+  /// Soft combined live-byte high water for the async decoded-cache profile.
+  /// Zero leaves the normal query resource unwrapped.
+  uint64_t decodedCachePressureHighBytes{0};
 
   /// Memory resource for output vectors. When set to a value different from
   /// memoryResource, a separate MR is created for output allocations.

@@ -21,6 +21,9 @@
 #include <cudf/types.hpp>
 
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace facebook::velox::config {
 class ConfigBase;
@@ -96,6 +99,13 @@ class CudfHiveConfig {
   static constexpr const char* kSerializeIoRequestsSession =
       "cudf.hive.serialize_io_requests";
 
+  // Worker catalog properties only. A zero budget or empty allowlist disables
+  // the cache; parquet.immutable-files (writer policy) does not opt it in.
+  static constexpr const char* kDecodedCacheMaxBytes =
+      "cudf.hive.decoded-cache-max-bytes";
+  static constexpr const char* kDecodedCacheImmutablePrefixes =
+      "cudf.hive.decoded-cache-immutable-prefixes";
+
   // Writer config options
 
   /// Whether new data can be inserted into a CudfHive file
@@ -124,11 +134,7 @@ class CudfHiveConfig {
   static constexpr const char* kWritev2PageHeadersSession =
       "parquet.writer.write_v2_page_headers";
 
-  CudfHiveConfig(std::shared_ptr<const config::ConfigBase> config) {
-    VELOX_CHECK_NOT_NULL(
-        config, "Config is null for CudfHiveConfig initialization");
-    config_ = std::move(config);
-  }
+  explicit CudfHiveConfig(std::shared_ptr<const config::ConfigBase> config);
 
   const std::shared_ptr<const config::ConfigBase>& config() const {
     return config_;
@@ -169,6 +175,12 @@ class CudfHiveConfig {
   bool serializeIoRequests() const;
   bool serializeIoRequestsSession(const config::ConfigBase* session) const;
 
+  size_t decodedCacheMaxBytes() const {
+    return decodedCacheMaxBytes_;
+  }
+
+  bool isDecodedCacheImmutablePath(std::string_view path) const;
+
   bool immutableFiles() const;
 
   bool writeTimestampsAsUTC() const;
@@ -182,5 +194,7 @@ class CudfHiveConfig {
 
  private:
   std::shared_ptr<const config::ConfigBase> config_;
+  size_t decodedCacheMaxBytes_{0};
+  std::vector<std::string> decodedCacheImmutablePrefixes_;
 };
 } // namespace facebook::velox::cudf_velox::connector::hive

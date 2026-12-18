@@ -31,6 +31,7 @@
 
 #include "velox/common/Casts.h"
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
+#include "velox/common/serialization/Serializable.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/common/FileColumnHandle.h"
 #include "velox/connectors/common/FileSplitReader.h"
@@ -55,6 +56,8 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <folly/json.h>
+
 #include <algorithm>
 #include <limits>
 #include <span>
@@ -67,6 +70,38 @@ using namespace facebook::velox::connector;
 using namespace facebook::velox::connector::hive;
 
 namespace {
+
+// These flat predicates serialize their complete literals, bounds and null
+// policy. Preserve the order used to build the cuDF AST. Do not infer cache
+// identity for other predicates from AST pointer identity or debug strings.
+std::optional<std::string> decodedCachePushdownKey(
+    const common::SubfieldFilters& filters) {
+  auto key = folly::dynamic::array();
+  for (const auto& [field, filter] : filters) {
+    if (!filter || field.path().size() != 1 || !filter->isDeterministic()) {
+      return std::nullopt;
+    }
+    switch (filter->kind()) {
+      case common::FilterKind::kIsNull:
+      case common::FilterKind::kIsNotNull:
+      case common::FilterKind::kBigintRange:
+      case common::FilterKind::kBigintValuesUsingBitmask:
+      case common::FilterKind::kBigintValuesUsingHashTable:
+      case common::FilterKind::kBytesRange:
+      case common::FilterKind::kBytesValues:
+        key.push_back(
+            folly::dynamic::array(field.toString(), filter->serialize()));
+        break;
+      default:
+        return std::nullopt;
+    }
+  }
+  auto serialized = folly::json::serialize(key, getSerializationOptions());
+  if (serialized.size() > 16 * 1024) {
+    return std::nullopt;
+  }
+  return serialized;
+}
 
 std::optional<cudf::type_id> parquetIntegerType(
     const cudf::io::parquet::SchemaElement& schema) {
@@ -751,7 +786,14 @@ std::unique_ptr<CudfSplitReader> CudfHiveDataSource::createCudfSplitReader() {
       ioStatistics_,
       ioStats_,
       subfieldFilterAst_,
-      readerFilters.empty() ? nullptr : &readerFilters);
+      readerFilters.empty() ? nullptr : &readerFilters,
+      /*allowDecodedPassCache=*/true,
+      subfieldFilterAst_ && !hasDecimalSubfieldFilter_ &&
+              !hasTimestampSubfieldFilter_ &&
+              cudfHiveConfig_->decodedCacheMaxBytes() > 0 &&
+              cudfHiveConfig_->isDecodedCacheImmutablePath(split_->filePath)
+          ? decodedCachePushdownKey(subfieldFilters_)
+          : std::nullopt);
 }
 
 void CudfHiveDataSource::convertSplit(std::shared_ptr<ConnectorSplit> split) {
