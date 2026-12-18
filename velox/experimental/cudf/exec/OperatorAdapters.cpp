@@ -1447,7 +1447,12 @@ class WindowAdapter : public OperatorAdapter {
   bool canRunOnGPU(
       const exec::Operator* /*op*/,
       const core::PlanNodePtr& planNode,
-      exec::DriverCtx* /*ctx*/) const override {
+      exec::DriverCtx* ctx) const override {
+    if (ctx->queryConfig().get<bool>(
+            CudfConfig::kCudfWindowCpuFallback,
+            CudfConfig::getInstance().windowCpuFallback)) {
+      return false;
+    }
     auto windowNode =
         std::dynamic_pointer_cast<const core::WindowNode>(planNode);
     if (!windowNode) {

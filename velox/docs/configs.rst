@@ -1792,6 +1792,41 @@ Note: These configurations are experimental and subject to change.
      - integer
      - 16
      - Number of threads that copy KvikIO data from the AsyncDataCache to the GPU. The value must be positive. One thread pool serves the whole process. The value is read once, when the first cached GPU read creates the pool.
+   * - cudf.window_rank_output_batch_rows
+     - integer
+     - 0
+     - Positive values cap each GPU output gather by row count for an unsorted
+       window with one ``RANK()``, one partition key and one sort key. Zero
+       disables this path. Each query can override the process default.
+       The path avoids a full sorted payload copy, but still buffers the input
+       and sorts and ranks all keys before emitting output.
+       ``cudfWindowBoundedRankGatherRows`` reports the rows gathered per batch.
+   * - cudf.window_rank_keys_only_enabled
+     - bool
+     - false
+     - Requires a positive ``cudf.window_rank_output_batch_rows``. For eligible
+       windows with multiple input batches, concatenate and sort only the two
+       rank keys, then gather each output batch from the original GPU batches
+       in stable sorted order. Each query can override the process default.
+       ``cudfWindowKeysOnlyRankRows`` reports rows prepared by this path.
+       It bounds extra payload copies by output batch rows, not bytes. It
+       still needs the original input and global key/sort/rank state in device
+       memory, including when one partition contains all rows.
+   * - cudf.window_rank_filter_enabled
+     - bool
+     - false
+     - Requires a positive ``cudf.window_rank_output_batch_rows`` and an
+       eligible bounded RANK window immediately consumed by a GPU filter
+       comparing its rank output to a non-null integer constant (``<=`` or
+       ``<``, including reversed comparisons). The filter stays in the plan.
+       The window keeps ties while pruning per input batch and again after
+       computing global ranks, before gathering the final payload. It uses
+       keys-only ranking for multiple batches. Compound predicates and
+       intervening operators are not recognized; ties can still leave all
+       rows in the candidate set. Each query can override the process default.
+       Counters: ``cudfWindowRankFilterInputRows``,
+       ``cudfWindowRankFilterLocalPrunedRows``, and
+       ``cudfWindowRankFilterGlobalPrunedRows``.
    * - cudf.function_engine
      - string
      - presto

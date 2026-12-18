@@ -20,6 +20,7 @@
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
+#include "velox/experimental/cudf/exec/CudfWindow.h"
 #include "velox/experimental/cudf/exec/GpuCapabilities.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
@@ -36,6 +37,8 @@
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/core/QueryConfig.h"
+#include "velox/exec/FilterProject.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
 
@@ -96,6 +99,9 @@ bool CompileState::compile(bool allowCpuFallback) {
 
   bool replacementsMade = false;
   auto ctx = driver_.driverCtx();
+  const bool rankFilterEnabled = ctx->queryConfig().get<bool>(
+      CudfConfig::kCudfWindowRankFilterEnabled,
+      CudfConfig::getInstance().windowRankFilterEnabled);
 
   // Use adapter registry for GPU Operator Replacement
   auto& registry = OperatorAdapterRegistry::getInstance();
@@ -259,6 +265,18 @@ bool CompileState::compile(bool allowCpuFallback) {
             "Adapter replaced an operator with nothing: {}",
             adapter->name());
         for (auto& r : replacements) {
+          // Inspect the actual next operator before replacement, including the
+          // filter inside a fused FilterProject. Do not remove or rewrite it.
+          if (auto* window = rankFilterEnabled ? r->as<CudfWindow>() : nullptr;
+              window && operatorIndex + 1 < operators.size() &&
+              opProps[operatorIndex + 1].eligibleToRunOnGpu() &&
+              opProps[operatorIndex + 1].eligibleToAcceptGpuInput()) {
+            if (auto* next =
+                    operators[operatorIndex + 1]->as<exec::FilterProject>();
+                next && next->filterNode()) {
+              window->maybePushRankFilter(*next->filterNode());
+            }
+          }
           replaceOp.push_back(std::move(r));
         }
       }
@@ -736,6 +754,27 @@ void CudfConfig::initialize(
   }
   if (config.find(kCudfTopNBatchSize) != config.end()) {
     topNBatchSize = folly::to<int32_t>(config[kCudfTopNBatchSize]);
+  }
+  if (auto it = config.find(kCudfWindowRankOutputBatchRows);
+      it != config.end()) {
+    const auto rows = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        rows.hasValue() && rows.value() >= 0,
+        "{} must be a non-negative 32-bit integer: {}",
+        kCudfWindowRankOutputBatchRows,
+        it->second);
+    windowRankOutputBatchRows = rows.value();
+  }
+  if (const auto it = config.find(kCudfWindowRankKeysOnlyEnabled);
+      it != config.end()) {
+    windowRankKeysOnlyEnabled = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kCudfWindowRankFilterEnabled);
+      it != config.end()) {
+    windowRankFilterEnabled = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kCudfWindowCpuFallback); it != config.end()) {
+    windowCpuFallback = folly::to<bool>(it->second);
   }
   if (config.find(kCudfTimestampUnit) != config.end()) {
     const auto& unit = config[kCudfTimestampUnit];

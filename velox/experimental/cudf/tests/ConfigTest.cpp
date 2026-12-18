@@ -70,6 +70,37 @@ TEST(ConfigTest, finalGroupbyHostSpill) {
       "cudf.final_groupby_spill_host_limit_bytes must be an integer >= 1");
 }
 
+TEST(ConfigTest, windowRankOutputBatchRows) {
+  CudfConfig config;
+  EXPECT_EQ(config.windowRankOutputBatchRows, 0);
+  config.initialize({{CudfConfig::kCudfWindowRankOutputBatchRows, "65536"}});
+  EXPECT_EQ(config.windowRankOutputBatchRows, 65'536);
+  for (const auto* invalid : {"-1", "2147483648", "abc"}) {
+    VELOX_ASSERT_USER_THROW(
+        config.initialize(
+            {{CudfConfig::kCudfWindowRankOutputBatchRows, invalid}}),
+        "cudf.window_rank_output_batch_rows must be a non-negative");
+  }
+}
+
+TEST(ConfigTest, windowRankKeysOnlyEnabled) {
+  CudfConfig config;
+  EXPECT_FALSE(config.windowRankKeysOnlyEnabled);
+  config.initialize({{CudfConfig::kCudfWindowRankKeysOnlyEnabled, "true"}});
+  EXPECT_TRUE(config.windowRankKeysOnlyEnabled);
+  config.initialize({{CudfConfig::kCudfWindowRankKeysOnlyEnabled, "false"}});
+  EXPECT_FALSE(config.windowRankKeysOnlyEnabled);
+}
+
+TEST(ConfigTest, windowRankFilterEnabled) {
+  CudfConfig config;
+  EXPECT_FALSE(config.windowRankFilterEnabled);
+  config.initialize({{CudfConfig::kCudfWindowRankFilterEnabled, "true"}});
+  EXPECT_TRUE(config.windowRankFilterEnabled);
+  config.initialize({{CudfConfig::kCudfWindowRankFilterEnabled, "false"}});
+  EXPECT_FALSE(config.windowRankFilterEnabled);
+}
+
 TEST(ConfigTest, cudfConfig) {
   std::unordered_map<std::string, std::string> options = {
       {CudfConfig::kCudfEnabled, "false"},

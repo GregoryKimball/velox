@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/CudfNoDefaults.h"
+#include "velox/experimental/cudf/exec/CudfJoinIndices.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
 #include "velox/experimental/cudf/exec/DecimalAggregationHostOps.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
@@ -28,25 +29,34 @@
 #include "velox/type/Type.h"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/groupby.hpp>
+#include <cudf/partitioning.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/rolling/range_window_bounds.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/search.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 
+#include <cuda_runtime_api.h>
 #include <nvtx3/nvtx3.hpp>
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <unordered_set>
@@ -458,6 +468,19 @@ int64_t constantIntegerOrBigintValue(const core::ConstantTypedExpr& constExpr) {
     return constExpr.value().value<int32_t>();
   }
   return constExpr.value().value<int64_t>();
+}
+
+std::unique_ptr<cudf::column>
+rankLimitMask(cudf::column_view ranks, int64_t limit, cuda::stream_ref stream) {
+  const auto bound =
+      cudf::numeric_scalar<int64_t>(limit, true, stream, tempMrs());
+  return cudf::binary_operation(
+      ranks,
+      bound,
+      cudf::binary_operator::LESS_EQUAL,
+      cudf::data_type{cudf::type_id::BOOL8},
+      stream,
+      tempMrs());
 }
 
 std::unique_ptr<cudf::rolling_aggregation> makeRollingAggregation(
@@ -901,37 +924,108 @@ CudfWindow::CudfWindow(
     nullOrders_.push_back(
         nullsBefore ? cudf::null_order::BEFORE : cudf::null_order::AFTER);
   }
+
+  const auto& config = CudfConfig::getInstance();
+  const auto batchRows = driverCtx->queryConfig().get<int32_t>(
+      CudfConfig::kCudfWindowRankOutputBatchRows,
+      config.windowRankOutputBatchRows);
+  VELOX_USER_CHECK_GE(
+      batchRows,
+      0,
+      "{} must be non-negative",
+      CudfConfig::kCudfWindowRankOutputBatchRows);
+  const auto& funcs = windowNode_->windowFunctions();
+  if (batchRows > 0 && !windowNode_->inputsSorted() &&
+      partitionKeyIndices_.size() == 1 && sortKeyIndices_.size() == 1 &&
+      funcs.size() == 1 && funcs[0].functionCall->inputs().empty() &&
+      stripFunctionPrefix(
+          funcs[0].functionCall->name(), config.functionNamePrefix) == "rank") {
+    rankOutputBatchRows_ = batchRows;
+    rankKeysOnlyEnabled_ = driverCtx->queryConfig().get<bool>(
+        CudfConfig::kCudfWindowRankKeysOnlyEnabled,
+        config.windowRankKeysOnlyEnabled);
+  }
+}
+
+void CudfWindow::maybePushRankFilter(const core::FilterNode& filter) {
+  if (rankOutputBatchRows_ == 0 ||
+      filter.sources().front().get() != windowNode_.get()) {
+    return;
+  }
+  const auto* call =
+      dynamic_cast<const core::CallTypedExpr*>(filter.filter().get());
+  if (!call || call->inputs().size() != 2) {
+    return;
+  }
+  const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
+  const auto& name = call->name();
+  const bool forward = name == prefix + "lessthanorequal" ||
+      name == prefix + "lte" || name == prefix + "lessthan" ||
+      name == prefix + "lt";
+  const bool reverse = name == prefix + "greaterthanorequal" ||
+      name == prefix + "gte" || name == prefix + "greaterthan" ||
+      name == prefix + "gt";
+  if (!forward && !reverse) {
+    return;
+  }
+  const auto* field = dynamic_cast<const core::FieldAccessTypedExpr*>(
+      call->inputs()[forward ? 0 : 1].get());
+  auto* limitExpr = call->inputs()[forward ? 1 : 0].get();
+  // Accept a lossless cast of an integer literal to the rank type.
+  if (const auto* cast = dynamic_cast<const core::CastTypedExpr*>(limitExpr);
+      cast && cast->type()->isBigint() &&
+      (cast->inputs()[0]->type()->isInteger() ||
+       cast->inputs()[0]->type()->isBigint())) {
+    limitExpr = cast->inputs()[0].get();
+  }
+  const auto* bound = dynamic_cast<const core::ConstantTypedExpr*>(limitExpr);
+  if (!field || !field->isInputColumn() || !field->type()->isBigint() ||
+      outputType_->getChildIdxIfExists(field->name()) !=
+          inputRowType_->size() ||
+      !bound || !(bound->type()->isInteger() || bound->type()->isBigint()) ||
+      bound->isNull()) {
+    return;
+  }
+  const bool strict = name == prefix + "lt" || name == prefix + "lessthan" ||
+      name == prefix + "gt" || name == prefix + "greaterthan";
+  const auto value = constantIntegerOrBigintValue(*bound);
+  rankFilterLimit_ = value <= 0 ? 0 : value - strict;
+  rankKeysOnlyEnabled_ = true;
 }
 
 void CudfWindow::doAddInput(RowVectorPtr input) {
-  // Queue inputs, process all at once.
-  if (input->size() > 0) {
-    auto cudfInput = std::dynamic_pointer_cast<CudfVector>(input);
-    VELOX_CHECK_NOT_NULL(cudfInput, "CudfWindow expects CudfVector input");
-    inputBatches_.push_back(std::move(cudfInput));
+  if (input->size() == 0) {
+    return;
   }
+  auto cudfInput = std::dynamic_pointer_cast<CudfVector>(std::move(input));
+  VELOX_CHECK_NOT_NULL(cudfInput, "CudfWindow expects CudfVector input");
+  if (rankFilterLimit_) {
+    rankFilterInputRows_ += cudfInput->size();
+    if (*rankFilterLimit_ == 0) {
+      return;
+    }
+    if (cudfInput->size() > *rankFilterLimit_) {
+      cudfInput = pruneRankInput(std::move(cudfInput));
+    }
+  }
+  inputBatches_.push_back(std::move(cudfInput));
 }
 
 void CudfWindow::computeRankColumnsBatch(
-    const cudf::table_view& sortedInput,
+    const cudf::table_view& orderKeys,
+    const cudf::table_view& partitionKeys,
     const std::vector<std::pair<size_t, std::string>>& pendingRanks,
-    cudf::groupby::groupby* rankGrouper,
     std::vector<std::unique_ptr<cudf::column>>& windowResultCols,
+    cudf::size_type numRows,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) const {
-  if (pendingRanks.empty()) {
-    return;
-  }
-
-  const auto numRows = logicalRowCount_;
   // Rank accepts one input column. View multiple ORDER BY keys as a struct so
   // peer matching uses the whole key, including nulls. The rows are already in
   // the requested sort order.
   cudf::column_view rankValues;
-  if (sortKeyIndices_.size() == 1) {
-    rankValues = sortedInput.column(sortKeyIndices_[0]);
-  } else if (sortKeyIndices_.size() > 1) {
-    auto sortKeys = sortedInput.select(sortKeyIndices_);
+  if (orderKeys.num_columns() == 1) {
+    rankValues = orderKeys.column(0);
+  } else if (orderKeys.num_columns() > 1) {
     rankValues = cudf::column_view{
         cudf::data_type{cudf::type_id::STRUCT},
         numRows,
@@ -939,14 +1033,14 @@ void CudfWindow::computeRankColumnsBatch(
         nullptr,
         0,
         0,
-        std::vector<cudf::column_view>{sortKeys.begin(), sortKeys.end()}};
+        std::vector<cudf::column_view>{orderKeys.begin(), orderKeys.end()}};
   }
   auto colOrder =
       sortKeyIndices_.empty() ? cudf::order::ASCENDING : sortOrders_[0];
   auto nullOrd =
       sortKeyIndices_.empty() ? cudf::null_order::BEFORE : nullOrders_[0];
 
-  if (partitionKeyIndices_.empty()) {
+  if (partitionKeys.num_columns() == 0) {
     for (const auto& [funcIndex, baseName] : pendingRanks) {
       if (sortKeyIndices_.empty() && baseName != "row_number") {
         windowResultCols[funcIndex] =
@@ -991,7 +1085,7 @@ void CudfWindow::computeRankColumnsBatch(
       request.values = rankValues;
     } else {
       // row_number without ORDER BY: values column is unused for tie detection.
-      request.values = sortedInput.column(partitionKeyIndices_[0]);
+      request.values = partitionKeys.column(0);
     }
     request.aggregations.push_back(
         cudf::make_rank_aggregation<cudf::groupby_scan_aggregation>(
@@ -1007,8 +1101,15 @@ void CudfWindow::computeRankColumnsBatch(
     return;
   }
 
-  VELOX_CHECK_NOT_NULL(rankGrouper);
-  auto scanResult = rankGrouper->scan(scanRequests, stream, withTempMr(mr));
+  cudf::groupby::groupby rankGrouper(
+      partitionKeys,
+      cudf::null_policy::INCLUDE,
+      cudf::sorted::YES,
+      std::vector<cudf::order>(
+          partitionKeys.num_columns(), cudf::order::ASCENDING),
+      std::vector<cudf::null_order>(
+          partitionKeys.num_columns(), cudf::null_order::BEFORE));
+  auto scanResult = rankGrouper.scan(scanRequests, stream, withTempMr(mr));
   auto& aggResults = scanResult.second;
   VELOX_CHECK_EQ(aggResults.size(), scanRequests.size());
   for (size_t i = 0; i < scanRequests.size(); ++i) {
@@ -1166,8 +1267,339 @@ std::unique_ptr<cudf::column> CudfWindow::computeAggregateColumn(
       partKeys, inputCol, func, std::move(agg), isFullPartition, stream, mr);
 }
 
+cudf::table_view CudfWindow::boundedRankInput() const {
+  if (rankInput_) {
+    return rankInput_->view();
+  }
+  return inputBatches_.front()->getTableView();
+}
+
+CudfVectorPtr CudfWindow::pruneRankInput(CudfVectorPtr input) {
+  // A rank is 1 + the number of strictly better rows in its partition.
+  // Keeping batch-local rank <= K preserves the first K better rows (or all
+  // better rows if fewer), so the global pass preserves membership and exact
+  // rank for every winner. Never truncate a tie group at a row count.
+  const auto stream = input->stream();
+  const auto fullInput = input->getTableView();
+  const auto keys =
+      fullInput.select({partitionKeyIndices_[0], sortKeyIndices_[0]});
+  const auto order = rankSortOrder(keys, stream, get_temp_mr());
+  auto sortedKeys = cudf::gather(
+      keys,
+      order->view(),
+      cudf::out_of_bounds_policy::DONT_CHECK,
+      stream,
+      tempMrs());
+  const auto ranks =
+      computeBoundedRank(sortedKeys->view(), stream, get_temp_mr());
+  sortedKeys.reset();
+  const auto mask = rankLimitMask(ranks->view(), *rankFilterLimit_, stream);
+  const auto selected = cudf::apply_retention_mask(
+      cudf::table_view{{order->view()}}, mask->view(), stream, tempMrs());
+  const auto rows = selected->num_rows();
+  if (rows == input->size()) {
+    return input;
+  }
+  // Restore arrival order so the later stable global sort has the same input
+  // order for ties as the original unpruned window.
+  const auto inInputOrder =
+      cudf::sort(selected->view(), {}, {}, stream, tempMrs());
+  auto payload = cudf::gather(
+      fullInput,
+      inInputOrder->view().column(0),
+      cudf::out_of_bounds_policy::DONT_CHECK,
+      cudf::negative_index_policy::NOT_ALLOWED,
+      stream,
+      withTempMr(get_output_mr()));
+  // Input and result both free on the producing stream, after these reads.
+  return std::make_shared<CudfVector>(
+      pool(), inputRowType_, rows, std::move(payload), stream);
+}
+
+std::unique_ptr<cudf::column> CudfWindow::rankSortOrder(
+    const cudf::table_view& keys,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) const {
+  return cudf::stable_sorted_order(
+      keys,
+      {cudf::order::ASCENDING, sortOrders_[0]},
+      {cudf::null_order::BEFORE, nullOrders_[0]},
+      stream,
+      withTempMr(mr));
+}
+
+std::unique_ptr<cudf::table> CudfWindow::sortBoundedRankKeys(
+    const cudf::table_view& keys,
+    rmm::device_async_resource_ref mr) {
+  rankOrder_ = rankSortOrder(keys, stream_, mr);
+  return cudf::gather(
+      keys,
+      rankOrder_->view(),
+      cudf::out_of_bounds_policy::DONT_CHECK,
+      stream_,
+      tempMrs());
+}
+
+std::unique_ptr<cudf::column> CudfWindow::computeBoundedRank(
+    const cudf::table_view& sortedKeys,
+    cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) const {
+  // Rank an entire sorted input or candidate set, never individual output
+  // tiles: a peer group or partition may span arbitrarily many tiles.
+  std::vector<std::unique_ptr<cudf::column>> results(1);
+  computeRankColumnsBatch(
+      sortedKeys.select({1}),
+      sortedKeys.select({0}),
+      {{0, "rank"}},
+      results,
+      sortedKeys.num_rows(),
+      stream,
+      mr);
+  return std::move(results[0]);
+}
+
+void CudfWindow::prepareKeysOnlyRank(rmm::device_async_resource_ref mr) {
+  const auto numBatches = inputBatches_.size();
+  VELOX_CHECK_LT(
+      numBatches,
+      static_cast<size_t>(std::numeric_limits<cudf::size_type>::max()));
+  std::vector<cudf::size_type> offsets{0};
+  offsets.reserve(numBatches + 1);
+  rankInputRowsRemaining_.reserve(numBatches);
+  std::vector<cuda::stream_ref> inputStreams;
+  std::unordered_set<cudaStream_t> seenStreams;
+  std::vector<cudf::table_view> keyViews;
+  keyViews.reserve(numBatches);
+  for (const auto& batch : inputBatches_) {
+    offsets.push_back(offsets.back() + batch->size());
+    rankInputRowsRemaining_.push_back(batch->size());
+    const auto producer = batch->stream();
+    if (producer.get() != stream_.get() &&
+        seenStreams.insert(producer.get()).second) {
+      inputStreams.push_back(producer);
+    }
+    keyViews.push_back(batch->getTableView().select(
+        {partitionKeyIndices_[0], sortKeyIndices_[0]}));
+  }
+
+  rankInputOffsets_ = cudf::make_numeric_column(
+      cudf::data_type{cudf::type_id::INT32},
+      static_cast<cudf::size_type>(offsets.size()),
+      cudf::mask_state::UNALLOCATED,
+      stream_,
+      tempMrs());
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+      rankInputOffsets_->mutable_view().data<cudf::size_type>(),
+      offsets.data(),
+      offsets.size() * sizeof(cudf::size_type),
+      cudaMemcpyHostToDevice,
+      stream_.get()));
+  stream_.sync(); // The host offsets only need to live through this copy.
+
+  cudf::detail::join_streams(inputStreams, stream_);
+  auto keys = cudf::concatenate(keyViews, stream_, tempMrs());
+  auto sortedKeys = sortBoundedRankKeys(keys->view(), mr);
+  keys.reset();
+  rankResult_ = computeBoundedRank(sortedKeys->view(), stream_, mr);
+  stats_.wlock()->addRuntimeStat(
+      kKeysOnlyRankRows, RuntimeCounter(logicalRowCount_));
+}
+
+std::unique_ptr<cudf::table> CudfWindow::gatherKeysOnlyRankPayload(
+    const cudf::column_view& indices,
+    rmm::device_async_resource_ref mr) {
+  const auto offsets = rankInputOffsets_->view();
+  const auto numBatches = offsets.size() - 1;
+  const auto ends = cudf::slice(offsets, {1, offsets.size()}, stream_)[0];
+  const auto batchIds = cudf::upper_bound(
+      cudf::table_view{{ends}},
+      cudf::table_view{{indices}},
+      {cudf::order::ASCENDING},
+      {cudf::null_order::BEFORE},
+      stream_,
+      tempMrs());
+  const auto starts = cudf::gather(
+      cudf::table_view{{offsets}},
+      batchIds->view(),
+      cudf::out_of_bounds_policy::DONT_CHECK,
+      stream_,
+      tempMrs());
+  const auto localIndices = cudf::binary_operation(
+      indices,
+      starts->view().column(0),
+      cudf::binary_operator::SUB,
+      indices.type(),
+      stream_,
+      tempMrs());
+  const auto positions =
+      CudfJoinIndices::sequence(indices.size(), stream_, get_temp_mr());
+  // Only routing offsets come back to the host. Grouping tile-local indices
+  // by input batch avoids scanning the entire permutation for every source.
+  auto [routed, ranges] = cudf::partition(
+      cudf::table_view{{localIndices->view(), positions->view()}},
+      batchIds->view(),
+      numBatches,
+      stream_,
+      tempMrs());
+  const auto routes = routed->view();
+  std::vector<std::unique_ptr<cudf::table>> fragments;
+  for (cudf::size_type i = 0; i < numBatches; ++i) {
+    const auto begin = ranges[i];
+    const auto end = ranges[i + 1];
+    if (begin == end) {
+      continue;
+    }
+    auto& batch = inputBatches_[i];
+    const auto rows = end - begin;
+    auto& remaining = rankInputRowsRemaining_[i];
+    VELOX_CHECK_NOT_NULL(batch);
+    VELOX_CHECK_LE(rows, remaining);
+    const bool singleSource = rows == indices.size();
+    const auto gatherMap = singleSource
+        ? localIndices->view()
+        : cudf::slice(routes.column(0), {begin, end}, stream_)[0];
+    auto fragment = cudf::gather(
+        batch->getTableView(),
+        gatherMap,
+        cudf::out_of_bounds_policy::DONT_CHECK,
+        cudf::negative_index_policy::NOT_ALLOWED,
+        stream_,
+        singleSource ? withTempMr(mr) : tempMrs());
+    remaining -= rows;
+    if (remaining == 0) {
+      // The original buffers (including packed input) still free on their
+      // producer stream. Fence the final read without mutating a shared owner.
+      if (batch->stream().get() != stream_.get()) {
+        CudaEvent(cudaEventDisableTiming)
+            .recordFrom(stream_)
+            .waitOn(batch->stream());
+      }
+      batch.reset();
+    }
+    if (singleSource) {
+      // The unpartitioned indices already have the desired order.
+      return fragment;
+    }
+    fragments.push_back(std::move(fragment));
+  }
+
+  // Partition does not preserve order. Invert its tile-local position
+  // permutation before attaching the already globally ordered rank slice.
+  const auto restore =
+      cudf::sorted_order(routes.select({1}), {}, {}, stream_, tempMrs());
+  auto grouped =
+      concatenateTables(std::move(fragments), stream_, get_temp_mr());
+  return cudf::gather(
+      grouped->view(),
+      restore->view(),
+      cudf::out_of_bounds_policy::DONT_CHECK,
+      cudf::negative_index_policy::NOT_ALLOWED,
+      stream_,
+      withTempMr(mr));
+}
+
+void CudfWindow::pruneRankOutput() {
+  if (!rankFilterLimit_) {
+    return;
+  }
+  if (*rankFilterLimit_ < rankResult_->size()) {
+    auto mask = rankLimitMask(rankResult_->view(), *rankFilterLimit_, stream_);
+    auto selected =
+        cudf::apply_retention_mask(
+            cudf::table_view{{rankOrder_->view(), rankResult_->view()}},
+            mask->view(),
+            stream_,
+            withTempMr(get_output_mr()))
+            ->release();
+    rankOrder_ = std::move(selected[0]);
+    rankResult_ = std::move(selected[1]);
+  }
+  stats_.wlock()->addRuntimeStat(
+      kRankFilterGlobalPrunedRows,
+      RuntimeCounter(logicalRowCount_ - rankOrder_->size()));
+}
+
+void CudfWindow::releaseBoundedRankInputs() {
+  // A source can still have rows counted as remaining after the predicate
+  // removed those rows from the global permutation. Fence its final reads
+  // before dropping the reference on a different producer stream.
+  std::vector<cuda::stream_ref> producers;
+  for (const auto& batch : inputBatches_) {
+    if (batch && batch->stream().get() != stream_.get()) {
+      producers.push_back(batch->stream());
+    }
+  }
+  if (!producers.empty()) {
+    CudaEvent event(cudaEventDisableTiming);
+    streamsWaitForStream(event, producers, stream_);
+  }
+  inputBatches_.clear();
+}
+
+RowVectorPtr CudfWindow::getBoundedRankOutput() {
+  const auto rows =
+      std::min(rankOutputBatchRows_, rankOrder_->size() - rankOutputOffset_);
+  const auto end = rankOutputOffset_ + rows;
+  const auto indices =
+      cudf::slice(rankOrder_->view(), {rankOutputOffset_, end}, stream_)[0];
+  const auto mr = get_output_mr();
+  auto payload = rankInputOffsets_
+      ? gatherKeysOnlyRankPayload(indices, mr)
+      : cudf::gather(
+            boundedRankInput(),
+            indices,
+            cudf::out_of_bounds_policy::DONT_CHECK,
+            cudf::negative_index_policy::NOT_ALLOWED,
+            stream_,
+            withTempMr(mr));
+  auto cols = payload->release();
+
+  const auto ranks =
+      cudf::slice(rankResult_->view(), {rankOutputOffset_, end}, stream_)[0];
+  const auto expected =
+      veloxToCudfDataType(outputType_->childAt(inputRowType_->size()));
+  cols.push_back(
+      ranks.type() == expected
+          ? std::make_unique<cudf::column>(ranks, stream_, withTempMr(mr))
+          : cudf::cast(ranks, expected, stream_, withTempMr(mr)));
+  auto result = std::make_shared<CudfVector>(
+      pool(),
+      outputType_,
+      rows,
+      std::make_unique<cudf::table>(std::move(cols)),
+      stream_);
+  stats_.wlock()->addRuntimeStat(kBoundedRankGatherRows, RuntimeCounter(rows));
+
+  rankOutputOffset_ = end;
+  if (end == rankOrder_->size()) {
+    releaseBoundedRankInputs();
+    rankInput_.reset();
+    rankOrder_.reset();
+    rankResult_.reset();
+    rankInputOffsets_.reset();
+    rankInputRowsRemaining_.clear();
+    finished_ = true;
+  }
+  return result;
+}
+
 void CudfWindow::doNoMoreInput() {
   Operator::noMoreInput();
+  int64_t totalRows = 0;
+  for (const auto& batch : inputBatches_) {
+    totalRows += batch->size();
+  }
+  if (rankFilterLimit_) {
+    auto stats = stats_.wlock();
+    stats->addRuntimeStat(
+        kRankFilterInputRows, RuntimeCounter(rankFilterInputRows_));
+    stats->addRuntimeStat(
+        kRankFilterLocalPrunedRows,
+        RuntimeCounter(rankFilterInputRows_ - totalRows));
+    if (totalRows == 0) {
+      stats->addRuntimeStat(kRankFilterGlobalPrunedRows, RuntimeCounter(0));
+    }
+  }
   if (inputBatches_.empty()) {
     finished_ = true;
     stream_ = cudfGlobalStreamPool().get_stream();
@@ -1176,10 +1608,6 @@ void CudfWindow::doNoMoreInput() {
   }
 
   // Verify total row count doesn't exceed cudf's int32 limit.
-  int64_t totalRows = 0;
-  for (const auto& batch : inputBatches_) {
-    totalRows += batch->size();
-  }
   VELOX_CHECK_LE(
       totalRows,
       std::numeric_limits<cudf::size_type>::max(),
@@ -1187,9 +1615,38 @@ void CudfWindow::doNoMoreInput() {
       totalRows);
   logicalRowCount_ = static_cast<cudf::size_type>(totalRows);
 
-  stream_ = cudfGlobalStreamPool().get_stream();
+  // Use a lone input directly, including packed exchange input. Read it on
+  // its producer stream so its buffers can be safely freed on that stream.
+  const auto useSingleRankInput =
+      rankOutputBatchRows_ > 0 && inputBatches_.size() == 1;
+  stream_ = useSingleRankInput ? inputBatches_.front()->stream()
+                               : cudfGlobalStreamPool().get_stream();
   streamAcquired_ = true;
   auto mr = get_output_mr();
+
+  if (rankOutputBatchRows_ > 0) {
+    if (rankKeysOnlyEnabled_ && !useSingleRankInput) {
+      prepareKeysOnlyRank(mr);
+      pruneRankOutput();
+      return;
+    }
+    if (!useSingleRankInput) {
+      // Keep the source owners until concat has ordered their deallocation.
+      // On failure, doClose() synchronizes before releasing the retained
+      // inputs.
+      rankInput_ =
+          getConcatenatedTable(inputBatches_, inputRowType_, stream_, mr);
+      inputBatches_.clear();
+    }
+    auto sortedKeys = sortBoundedRankKeys(
+        boundedRankInput().select(
+            {partitionKeyIndices_[0], sortKeyIndices_[0]}),
+        mr);
+    rankResult_ = computeBoundedRank(sortedKeys->view(), stream_, mr);
+    sortedKeys.reset();
+    pruneRankOutput();
+    return;
+  }
 
   // Concatenate all input batches into one table with proper stream sync.
   auto allData = getConcatenatedTable(
@@ -1234,6 +1691,9 @@ RowVectorPtr CudfWindow::doGetOutput() {
   if (finished_ || !noMoreInput_) {
     return nullptr;
   }
+  if (rankOutputBatchRows_ > 0) {
+    return getBoundedRankOutput();
+  }
   if (!sortedData_) {
     finished_ = true;
     return nullptr;
@@ -1245,31 +1705,6 @@ RowVectorPtr CudfWindow::doGetOutput() {
 
   // Build partition key table for grouped_rolling_window.
   auto partKeys = sortedView.select(partitionKeyIndices_);
-
-  std::unique_ptr<cudf::groupby::groupby> rankGrouper;
-  if (!partitionKeyIndices_.empty()) {
-    bool needsRankGrouper = false;
-    const auto& prefix = CudfConfig::getInstance().functionNamePrefix;
-    for (const auto& func : windowNode_->windowFunctions()) {
-      const auto baseName =
-          stripFunctionPrefix(func.functionCall->name(), prefix);
-      if (baseName == "row_number" || baseName == "rank" ||
-          baseName == "dense_rank") {
-        needsRankGrouper = true;
-        break;
-      }
-    }
-    if (needsRankGrouper) {
-      rankGrouper = std::make_unique<cudf::groupby::groupby>(
-          sortedView.select(partitionKeyIndices_),
-          cudf::null_policy::INCLUDE,
-          cudf::sorted::YES,
-          std::vector<cudf::order>(
-              partitionKeyIndices_.size(), cudf::order::ASCENDING),
-          std::vector<cudf::null_order>(
-              partitionKeyIndices_.size(), cudf::null_order::BEFORE));
-    }
-  }
 
   std::vector<std::unique_ptr<cudf::column>> windowResultCols(
       windowNode_->windowFunctions().size());
@@ -1388,13 +1823,16 @@ RowVectorPtr CudfWindow::doGetOutput() {
     }
   }
 
-  computeRankColumnsBatch(
-      sortedView,
-      pendingRanks,
-      rankGrouper.get(),
-      windowResultCols,
-      stream_,
-      mr);
+  if (!pendingRanks.empty()) {
+    computeRankColumnsBatch(
+        sortedView.select(sortKeyIndices_),
+        partKeys,
+        pendingRanks,
+        windowResultCols,
+        logicalRowCount_,
+        stream_,
+        mr);
+  }
 
   if (!rangeRollingBatches.empty()) {
     ColumnOrView orderbyColHolder{cudf::column_view{}};
@@ -1483,6 +1921,11 @@ void CudfWindow::doClose() {
   }
   inputBatches_.clear();
   sortedData_.reset();
+  rankInput_.reset();
+  rankOrder_.reset();
+  rankResult_.reset();
+  rankInputOffsets_.reset();
+  rankInputRowsRemaining_.clear();
 }
 
 } // namespace facebook::velox::cudf_velox
