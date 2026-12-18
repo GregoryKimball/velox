@@ -16,6 +16,8 @@
 
 #include "velox/experimental/cudf/CudfNoDefaults.h"
 #include "velox/experimental/cudf/connectors/hive/BufferedInputDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 #include "velox/experimental/cudf/connectors/hive/CudfSplitReader.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
@@ -29,7 +31,9 @@
 #include "velox/connectors/hive/HiveConnectorSplit.h"
 #include "velox/connectors/hive/HiveDataSource.h"
 #include "velox/connectors/hive/TableHandle.h"
+#include "velox/functions/lib/string/StringCore.h"
 #include "velox/functions/lib/string/StringImpl.h"
+#include "velox/type/Filter.h"
 #ifdef VELOX_ENABLE_ABFS
 #include "velox/connectors/hive/storage_adapters/abfs/AbfsUtil.h"
 #endif
@@ -45,10 +49,17 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+
+#include <rmm/error.hpp>
 
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
+
+#include <fmt/ranges.h>
+#include <folly/json.h>
+#include <folly/lang/Bits.h>
 
 #include <algorithm>
 #include <limits>
@@ -175,6 +186,59 @@ std::unique_ptr<cudf::column> castTimestampColumns(
   return column;
 }
 
+// Footer bounds are usable only for an unambiguous, compatible scalar field.
+const cudf::io::parquet::SchemaElement* findIntegerFilterColumn(
+    std::span<const cudf::io::parquet::SchemaElement> schema,
+    const std::string& name,
+    cudf::data_type type,
+    bool caseInsensitive) {
+  if (!cudf::is_integral(type) || !cudf::is_signed(type)) {
+    return nullptr;
+  }
+  const auto isAscii = [](const std::string& columnName) {
+    return functions::stringCore::isAscii(columnName.data(), columnName.size());
+  };
+  if (caseInsensitive && !isAscii(name)) {
+    return nullptr;
+  }
+  const auto foldedName = caseInsensitive
+      ? functions::stringImpl::utf8StrToLowerCopy(name)
+      : std::string{};
+  const cudf::io::parquet::SchemaElement* field = nullptr;
+  for (auto index : schema.front().children_idx) {
+    const auto& child = schema[index];
+    // A non-ASCII sibling can make the case-insensitive mapping ambiguous.
+    if (caseInsensitive && !isAscii(child.name)) {
+      return nullptr;
+    }
+    const bool matchesName = caseInsensitive
+        ? functions::stringImpl::utf8StrToLowerCopy(child.name) == foldedName
+        : child.name == name;
+    if (matchesName) {
+      if (field != nullptr) {
+        return nullptr;
+      }
+      field = &child;
+    }
+  }
+  if (field == nullptr || field->max_repetition_level != 0 ||
+      !field->children_idx.empty()) {
+    return nullptr;
+  }
+  const auto width = cudf::size_of(type) * 8;
+  if (field->logical_type.has_value()) {
+    const auto& logicalType = *field->logical_type;
+    const bool matches =
+        logicalType.type == cudf::io::parquet::LogicalType::INTEGER &&
+        logicalType.is_signed() && logicalType.bit_width() == width;
+    return matches ? field : nullptr;
+  }
+  using ParquetType = cudf::io::parquet::Type;
+  const bool matches = (field->type == ParquetType::INT32 && width == 32) ||
+      (field->type == ParquetType::INT64 && width == 64);
+  return matches ? field : nullptr;
+}
+
 } // namespace
 
 std::unique_ptr<cudf::table> castDecimalColumnsToVeloxTypes(
@@ -213,7 +277,10 @@ CudfSplitReader::CudfSplitReader(
     const std::shared_ptr<CudfHiveConfig>& cudfHiveConfig,
     const std::shared_ptr<io::IoStatistics>& ioStatistics,
     const std::shared_ptr<IoStats>& ioStats,
-    const cudf::ast::expression* subfieldFilterAst)
+    const cudf::ast::expression* subfieldFilterAst,
+    const common::SubfieldFilters* dynamicFilters,
+    bool allowDecodedPassCache,
+    std::optional<std::string> decodedCachePushdownKey)
     : NvtxHelper(
           nvtx3::rgb{80, 171, 241},
           std::nullopt,
@@ -232,6 +299,8 @@ CudfSplitReader::CudfSplitReader(
           connectorQueryCtx->sessionProperties())),
       cudfHiveConfig_(cudfHiveConfig),
       pool_(connectorQueryCtx->memoryPool()),
+      allowDecodedPassCache_(allowDecodedPassCache),
+      decodedCachePushdownKey_(std::move(decodedCachePushdownKey)),
       baseReaderOpts_(pool_, nullptr),
       subfieldFilterAst_(subfieldFilterAst),
       pushdownFilterExpr_(subfieldFilterAst) {
@@ -249,6 +318,19 @@ CudfSplitReader::CudfSplitReader(
     }
   }
   VELOX_DCHECK_EQ(readColumnNames_.size(), readColumnTypes_.size());
+  if (dynamicFilters) {
+    const auto filterRowType = ROW(readColumnNames_, readColumnTypes_);
+    for (const auto& [field, filter] : *dynamicFilters) {
+      auto name = field.baseName();
+      const auto index = filterRowType->getChildIdxIfExists(name);
+      if (!index) {
+        continue;
+      }
+      if (auto type = tryVeloxToCudfDataType(filterRowType->childAt(*index))) {
+        readerDynamicFilters_.emplace_back(std::move(name), *type, filter);
+      }
+    }
+  }
   baseReaderOpts_.setDataIoStats(ioStatistics_);
   baseReaderOpts_.setMetadataIoStats(ioStatistics_);
 
@@ -298,6 +380,9 @@ void CudfSplitReader::prepareSplitInternal(
     VELOX_CHECK_NULL(
         pushdownFilter(),
         "A footer-derived row count cannot honor a pushed-down filter");
+    if (allowDecodedPassCache_ && cudfHiveConfig_->decodedCacheMaxBytes() > 0) {
+      recordDecodedCacheStat("cudfDecodedCacheRejectedScan");
+    }
     return;
   }
 
@@ -385,6 +470,7 @@ void CudfSplitReader::prepareSplit(dwio::common::RuntimeStats& runtimeStats) {
   if (emptySplit_) {
     return;
   }
+  filterDynamicRowGroups();
   prepareSplitInternal(runtimeStats);
 
   // Update runtime stats.
@@ -468,7 +554,59 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
     return std::nullopt;
   }
 
+  std::string cacheKey;
   if (not passState_->isChunkingSetup) {
+    if (decodedCache_) {
+      cacheKey = decodedCacheKeyForCurrentPass();
+      if (auto hit = decodedCache_->find(cacheKey)) {
+        std::unique_ptr<cudf::table> table;
+        const auto abandonRestore = [&] {
+          // A partial copy can still be using the packed data. Wait before
+          // dropping its pin, then allow the original path to retry.
+          stream_.sync();
+          hit.reset();
+          if (decodedCache_->eraseIfIdle(cacheKey)) {
+            recordDecodedCacheStat("cudfDecodedCacheEvictedPasses");
+          }
+          recordDecodedCacheStat("cudfDecodedCacheRestoreFailures");
+        };
+        try {
+          if (cudfHiveConfig_->decodedCacheCompress()) {
+            table = cudf::experimental::materialize(
+                {*hit->metadata,
+                 {static_cast<const uint8_t*>(hit->gpu_data->data()),
+                  hit->gpu_data->size()}},
+                stream_,
+                cudf::memory_resources{outputMr, outputMr});
+          } else {
+            table = std::make_unique<cudf::table>(
+                cudf::unpack(*hit), stream_, withTempMr(outputMr));
+          }
+        } catch (const rmm::out_of_memory&) {
+          abandonRestore();
+        } catch (const cudf::fatal_cuda_error&) {
+          throw;
+        } catch (const cudf::cuda_error& error) {
+          if (!cudfHiveConfig_->decodedCacheCompress() ||
+              error.error_code() != cudaErrorMemoryAllocation) {
+            throw;
+          }
+          abandonRestore();
+        }
+        if (table) {
+          // The owning result can outlive the split and move to another
+          // stream. Only this copy pins the cache entry.
+          stream_.sync();
+          recordDecodedCacheStat("cudfDecodedCacheHitPasses");
+          recordDecodedCacheStat("cudfDecodedCacheHitRows", table->num_rows());
+          hit.reset();
+          finishCurrentPass();
+          const auto numRows = table->num_rows();
+          return TableChunk{std::move(table), numRows};
+        }
+      }
+      recordDecodedCacheStat("cudfDecodedCacheMissPasses");
+    }
     setupChunkingForCurrentPass(outputMr);
     VELOX_CHECK(
         splitReader_->has_next_table_chunk(),
@@ -476,18 +614,12 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
   }
 
   auto tableWithMetadata = splitReader_->materialize_all_columns_chunk();
+  const bool lastChunk = !splitReader_->has_next_table_chunk();
 
   // This was the last chunk of the pass. Drop its fetch buffers and begin
   // I/O for the next pass while the caller consumes this table.
-  if (not splitReader_->has_next_table_chunk()) {
-    releaseCurrentPassData();
-    passState_->isChunkingSetup = false;
-    ++passState_->currentPass;
-    if (passState_->currentPass < passState_->passes.size()) {
-      startColumnChunkFetch();
-    } else {
-      passState_->passes.clear();
-    }
+  if (lastChunk) {
+    finishCurrentPass();
   }
 
   auto table = castDecimalColumnsToVeloxTypes(
@@ -497,10 +629,47 @@ std::optional<CudfSplitReader::TableChunk> CudfSplitReader::readNextChunk() {
       stream_,
       outputMr);
   const auto numRows = table->num_rows();
+  if (!cacheKey.empty()) {
+    if (!lastChunk) {
+      // A complete pass must be observationally one batch. Never publish
+      // just the first chunk of a multi-batch pass.
+      recordDecodedCacheStat("cudfDecodedCacheRejectedMultiBatchPasses");
+    } else {
+      size_t evictions = 0;
+      CudfDecodedPassCache::InsertStats stats;
+      const bool inserted = decodedCache_->insert(
+          std::move(cacheKey), *table, stream_, evictions, &stats);
+      recordDecodedCacheStat(
+          inserted ? "cudfDecodedCacheInsertedPasses"
+                   : "cudfDecodedCacheRejectedAdmissions");
+      if (inserted && stats.uncompressedBytes > 0) {
+        recordDecodedCacheStat(
+            "cudfDecodedCachePackedBytes", stats.payloadBytes);
+        recordDecodedCacheStat(
+            "cudfDecodedCacheUncompressedBytes", stats.uncompressedBytes);
+      }
+      if (stats.packAllocationFailed) {
+        recordDecodedCacheStat("cudfDecodedCachePackAllocationFailures");
+      }
+      if (evictions > 0) {
+        recordDecodedCacheStat("cudfDecodedCacheEvictedPasses", evictions);
+      }
+    }
+  }
   return TableChunk{std::move(table), numRows};
 }
 
 void CudfSplitReader::startColumnChunkFetch() {
+  if (decodedCache_ && passState_->currentPass < passState_->passes.size() &&
+      decodedCache_->contains(decodedCacheKeyForCurrentPass())) {
+    // Do not hold cache storage on behalf of preloaded/queued splits.
+    // A miss after eviction will fall through to fetchCurrentPass().
+    return;
+  }
+  fetchCurrentPass();
+}
+
+void CudfSplitReader::fetchCurrentPass() {
   // Return if there's no passes or if the fetch is already started or if
   // the chunking is already setup.
   if (passState_ == nullptr or
@@ -531,7 +700,7 @@ void CudfSplitReader::startColumnChunkFetch() {
 void CudfSplitReader::setupChunkingForCurrentPass(
     rmm::device_async_resource_ref mr) {
   // No-op when the fetch was already started while preparing the split.
-  startColumnChunkFetch();
+  fetchCurrentPass();
 
   // Wait for all reads of the pass to complete.
   passState_->fetch.wait();
@@ -554,15 +723,30 @@ void CudfSplitReader::releaseCurrentPassData() {
   passState_->fetch = {};
 }
 
+void CudfSplitReader::finishCurrentPass() {
+  releaseCurrentPassData();
+  passState_->isChunkingSetup = false;
+  ++passState_->currentPass;
+  if (passState_->currentPass < passState_->passes.size()) {
+    startColumnChunkFetch();
+  } else {
+    passState_->passes.clear();
+  }
+}
+
 void CudfSplitReader::resetSplit() {
   if (passState_ != nullptr) {
     releaseCurrentPassData();
   }
   splitReader_.reset();
   passState_.reset();
+  decodedCache_.reset();
+  decodedCacheSplitKey_.clear();
   dataSource_.reset();
   fileMetaDatas_.clear();
   pushdownFilterExpr_ = subfieldFilterAst_;
+  dynamicRowGroups_.clear();
+  dynamicFiltersSatisfied_ = false;
   hasSplitSpecificPushdownFilter_ = false;
   emptySplit_ = false;
   fileColumnNames_.clear();
@@ -601,6 +785,24 @@ cudf::io::source_info makeSourceInfo(const CudfHiveConnectorSplit& split) {
       std::vector<cudf::io::filepath_source>{std::move(source)}};
 }
 
+// Opens the split's file with KvikIO. Its reads go through 'cache' when the
+// split is cacheable and 'cache' is not null.
+std::unique_ptr<cudf::io::datasource> createKvikioDataSource(
+    const CudfHiveConnectorSplit& split,
+    cache::AsyncDataCache* cache,
+    const std::shared_ptr<IoStats>& ioStats,
+    const std::shared_ptr<io::IoStatistics>& ioStatistics) {
+  auto source =
+      std::move(cudf::io::make_datasources(makeSourceInfo(split)).front());
+  return maybeCacheKvikioDataSource(
+      std::move(source),
+      split.filePath,
+      cache,
+      split.cacheable,
+      ioStats,
+      ioStatistics);
+}
+
 } // namespace
 
 bool CudfSplitReader::ignoreMissingFiles() const {
@@ -636,8 +838,8 @@ void CudfSplitReader::setupCudfDataSource() {
   // Helper to create a KvikIO data source.
   auto makeKvikioDataSource = [&]() {
     try {
-      dataSource_ = std::move(
-          cudf::io::make_datasources(makeSourceInfo(*split_)).front());
+      dataSource_ = createKvikioDataSource(
+          *split_, connectorQueryCtx_->cache(), ioStats_, ioStatistics_);
     } catch (const std::system_error& e) {
       // KvikIO preserves errno for local opens only.
       // TODO: Ignore missing remote files once KvikIO reports them
@@ -755,9 +957,6 @@ void CudfSplitReader::setupReaderOptions() {
               cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(
                   sessionProperties))
           .timestamp_type(nativeTimestampType_.value_or(sessionTimestampType_))
-          // cuDF currently only folds ASCII letters, unlike the CPU reader's
-          // UTF-8 folding, so non-ASCII names (rare case) that differ in case
-          // do not match.
           .case_sensitive_names(not caseInsensitiveColumnNames_)
           .build();
 
@@ -826,6 +1025,92 @@ CudfSplitReader::fileMetaDatas() {
   return fileMetaDatas_;
 }
 
+void CudfSplitReader::filterDynamicRowGroups() {
+  if (readerDynamicFilters_.empty()) {
+    return;
+  }
+  const auto& metadata = fileMetaDatas_.front();
+  dynamicRowGroups_.assign(metadata.row_groups.size(), true);
+  std::vector<bool> allRowsMatch(metadata.row_groups.size(), true);
+  for (const auto& [name, type, filter] : readerDynamicFilters_) {
+    const auto* column = findIntegerFilterColumn(
+        metadata.schema, name, type, caseInsensitiveColumnNames_);
+    if (column == nullptr) {
+      // An unavailable predicate cannot prove all rows match, but other
+      // predicates can still reject row groups independently.
+      std::fill(allRowsMatch.begin(), allRowsMatch.end(), false);
+      continue;
+    }
+    for (size_t groupIndex = 0; groupIndex < metadata.row_groups.size();
+         ++groupIndex) {
+      if (!dynamicRowGroups_[groupIndex]) {
+        continue;
+      }
+      const auto& group = metadata.row_groups[groupIndex];
+      if (filter->kind() == common::FilterKind::kAlwaysFalse) {
+        dynamicRowGroups_[groupIndex] = false;
+        continue;
+      }
+      const auto chunk = std::find_if(
+          group.columns.begin(),
+          group.columns.end(),
+          [&](const auto& columnChunk) {
+            const auto& path = columnChunk.meta_data.path_in_schema;
+            return path.size() == 1 && path.front() == column->name;
+          });
+      if (chunk == group.columns.end() ||
+          filter->kind() != common::FilterKind::kBigintRange) {
+        allRowsMatch[groupIndex] = false;
+        continue;
+      }
+      const auto& stats = chunk->meta_data.statistics;
+      if (stats.null_count.has_value() && *stats.null_count == group.num_rows) {
+        dynamicRowGroups_[groupIndex] = filter->testNull();
+        continue;
+      }
+      const auto& lower =
+          stats.min_value.has_value() ? stats.min_value : stats.min;
+      const auto& upper =
+          stats.max_value.has_value() ? stats.max_value : stats.max;
+      using ParquetType = cudf::io::parquet::Type;
+      const auto width = chunk->meta_data.type == ParquetType::INT32 ? 4
+          : chunk->meta_data.type == ParquetType::INT64              ? 8
+                                                                     : 0;
+      if (width == 0 || !lower || !upper || lower->size() != width ||
+          upper->size() != width) {
+        allRowsMatch[groupIndex] = false;
+        continue;
+      }
+      const auto decode = [width](const auto& bytes) -> int64_t {
+        return width == 4
+            ? folly::Endian::little(folly::loadUnaligned<int32_t>(bytes.data()))
+            : folly::Endian::little(
+                  folly::loadUnaligned<int64_t>(bytes.data()));
+      };
+      const auto minimum = decode(*lower);
+      const auto maximum = decode(*upper);
+      if (minimum > maximum) {
+        allRowsMatch[groupIndex] = false;
+        continue;
+      }
+      const auto& range = static_cast<const common::BigintRange&>(*filter);
+      const bool hasNulls = stats.null_count.value_or(1) != 0;
+      dynamicRowGroups_[groupIndex] =
+          range.testInt64Range(minimum, maximum, hasNulls);
+      allRowsMatch[groupIndex] = allRowsMatch[groupIndex] &&
+          range.lower() <= minimum && range.upper() >= maximum &&
+          (!hasNulls || range.testNull());
+    }
+  }
+  dynamicFiltersSatisfied_ = true;
+  for (size_t i = 0; i < dynamicRowGroups_.size(); ++i) {
+    if (dynamicRowGroups_[i] && !allRowsMatch[i]) {
+      dynamicFiltersSatisfied_ = false;
+      break;
+    }
+  }
+}
+
 void CudfSplitReader::createCudfReader() {
   fileMetaDatas();
 
@@ -864,6 +1149,91 @@ void CudfSplitReader::createCudfReader() {
 
   passState_ = std::make_unique<RowGroupPassState>();
   passState_->passes = selectRowGroupPasses();
+  prepareDecodedCache();
+}
+
+void CudfSplitReader::prepareDecodedCache() {
+  const auto maxBytes = cudfHiveConfig_->decodedCacheMaxBytes();
+  if (!allowDecodedPassCache_ || maxBytes == 0) {
+    return;
+  }
+  if (!split_->cacheable ||
+      !cudfHiveConfig_->isDecodedCacheImmutablePath(split_->filePath)) {
+    recordDecodedCacheStat("cudfDecodedCacheRejectedPath");
+    return;
+  }
+  const auto* session = connectorQueryCtx_->sessionProperties();
+  if (passReadLimit_ == 0 ||
+      cudfHiveConfig_->useBufferedInputSession(session) ||
+      (pushdownFilter() != nullptr && !decodedCachePushdownKey_) ||
+      hasSplitSpecificPushdownFilter_ || nativeTimestampType_ ||
+      prependRowIndex_) {
+    recordDecodedCacheStat("cudfDecodedCacheRejectedScan");
+    return;
+  }
+  if (passState_->passes.empty()) {
+    return;
+  }
+
+  auto columns = folly::dynamic::array();
+  for (size_t i = 0; i < readColumnNames_.size(); ++i) {
+    const auto& name = readColumnNames_[i];
+    const auto& type = readColumnTypes_[i];
+    if (!type->isPrimitiveType() || !tryVeloxToCudfDataType(type) ||
+        !fileColumnNames_.contains(name)) {
+      recordDecodedCacheStat("cudfDecodedCacheRejectedScan");
+      return;
+    }
+    columns.push_back(folly::dynamic::array(name, type->toString()));
+  }
+
+  int device = -1;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  decodedCache_ = CudfDecodedPassCache::get(
+      maxBytes, device, cudfHiveConfig_->decodedCacheCompress());
+  if (!decodedCache_) {
+    recordDecodedCacheStat("cudfDecodedCacheRejectedBudget");
+    return;
+  }
+
+  const auto modified = split_->infoColumns.find("$file_modified_time");
+  // The operator's immutable-prefix assertion is required even when the
+  // split supplies a size/mtime: neither is a reliable object version alone.
+  decodedCacheSplitKey_ = folly::toJson(folly::dynamic::array(
+      split_->connectorId,
+      split_->filePath,
+      std::to_string(split_->start),
+      std::to_string(split_->size()),
+      std::to_string(dataSource_->size()),
+      split_->properties && split_->properties->modificationTime
+          ? std::to_string(*split_->properties->modificationTime)
+          : std::string{},
+      modified != split_->infoColumns.end() ? modified->second : std::string{},
+      std::move(columns),
+      decodedCachePushdownKey_.value_or(""),
+      static_cast<int>(sessionTimestampType_.id()),
+      caseInsensitiveColumnNames_,
+      readAllFileColumns_,
+      cudfHiveConfig_->isUsePandasMetadataSession(session),
+      cudfHiveConfig_->isUseArrowSchemaSession(session),
+      cudfHiveConfig_->isAllowMismatchedCudfHiveSchemasSession(session),
+      std::to_string(chunkReadLimit_),
+      std::to_string(passReadLimit_)));
+}
+
+std::string CudfSplitReader::decodedCacheKeyForCurrentPass() const {
+  // The reader has exactly one source. Dynamic pruning only changes these
+  // ordered row-group IDs; dynamic row filtering still runs in the data
+  // source after replay, against the current filters.
+  const auto& groups = passState_->passes[passState_->currentPass];
+  VELOX_DCHECK_EQ(groups.size(), 1);
+  return fmt::format("{}|{}", decodedCacheSplitKey_, fmt::join(groups[0], ","));
+}
+
+void CudfSplitReader::recordDecodedCacheStat(const char* name, int64_t value) {
+  if (ioStats_) {
+    ioStats_->addCounter(name, RuntimeCounter(value));
+  }
 }
 
 void CudfSplitReader::setupPageIndexes() {
@@ -897,6 +1267,13 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
         rowGroupIndices, readerOptions_, stream_);
   }
 
+  size_t numDynamicFilterSkippedRowGroups{0};
+  if (!dynamicRowGroups_.empty()) {
+    for (auto& groups : rowGroupIndices) {
+      numDynamicFilterSkippedRowGroups += std::erase_if(
+          groups, [&](auto group) { return !dynamicRowGroups_[group]; });
+    }
+  }
   const auto numRowGroups = std::accumulate(
       rowGroupIndices.begin(),
       rowGroupIndices.end(),
@@ -904,6 +1281,12 @@ CudfSplitReader::RowGroupPasses CudfSplitReader::selectRowGroupPasses() {
       [](auto sum, const auto& sourceRowGroups) {
         return sum + sourceRowGroups.size();
       });
+  if (ioStats_) {
+    ioStats_->addCounter(
+        "cudfDynamicFilterSkippedRowGroups",
+        RuntimeCounter(numDynamicFilterSkippedRowGroups));
+    ioStats_->addCounter("cudfSelectedRowGroups", RuntimeCounter(numRowGroups));
+  }
 
   // No row groups to read.
   if (numRowGroups == 0) {

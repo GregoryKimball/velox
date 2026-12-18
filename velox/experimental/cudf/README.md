@@ -47,6 +47,83 @@ before configuring.
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.
 
+#### Experimental decoded device scan cache
+
+This is a worker-local experiment for the regular cuDF Hive Parquet connector
+with KvikIO, not a replacement for the KvikIO host cache. It is disabled by
+default. Set both properties on the GPU worker's Hive catalog:
+
+- `cudf.hive.decoded-cache-max-bytes`: hard budget for cache allocations on the
+  worker's GPU (default `0`). For a 32 GiB Image 6 pressure-guard trial, try
+  `4294967296` (4 GiB). The first eligible catalog sets the worker budget;
+  an incompatible budget on another catalog is rejected. There is also a
+  limit of 4096 published passes per worker.
+- `cudf.hive.decoded-cache-immutable-prefixes`: comma-separated `s3://` or
+  absolute local directory prefixes, each ending in `/` (default empty).
+  Use only the exact immutable dimension table locations from the V2
+  metastore, for example the `date_dim/` and `item/` directories; do not
+  allowlist the dataset root or any table that can be overwritten, moved or
+  deleted. Restart the worker before reusing a location for different data.
+  The Parquet writer's `parquet.immutable-files` setting does not opt in.
+
+For the pressure-guard trial, set these worker cuDF properties before startup:
+
+- `cudf.memory_resource=async`, with `cudf.output_mr` unset or `async`, so
+  compute and output use the same guarded async CUDA resource.
+- `cudf.decoded-cache-pressure-high-bytes=30064771072` (28 GiB on a 32 GiB
+  worker). The low water is floor(7/8 of high), or `26306674688` bytes
+  (24.5 GiB) in this example. `0` (the default) leaves the query allocator
+  unwrapped; a positive value requires the async profile above.
+
+Before forwarding a normal allocation (including from outside TableScan), the
+guard adds its request to all tracked live and pending query/cache allocations.
+If that sum would exceed high water, the guard frees idle LRU passes until the
+request fits or there are no idle passes left. While pressured, the cache
+doesn't accept new fills or pins until tracked usage drops to low water. A fill
+that would itself cross high water is declined. The soft watermark never
+rejects a normal allocation; CUDA can still report a real OOM.
+
+The watermark counts bytes requested from the wrapped resource and cache, not
+physical GPU usage. Leave headroom for allocator rounding and retained pool
+memory, async frees not yet executed, allocations outside the wrapper (including
+direct CUDA/library or other-process allocations), and fragmentation. Pinned
+passes and in-flight fills cannot be reclaimed for the requesting allocation.
+Cache storage still uses synchronous CUDA allocation/free so idle victims are
+freed before the request proceeds; reclaiming them can synchronize GPU work.
+
+For the Image 6 cache-on control and treatment, keep KvikIO, the host cache,
+`parquet.reader.pass-read-limit=134217728`, the existing chunk-read limit and
+dynamic filters unchanged. An eligible scan caches the requested flat
+physical columns only when an entire elected read pass returns a single,
+nonempty chunk. It keys on the connector/file identity, byte range, ordered
+projection and logical types, exact supported flat pushdown predicates,
+reader options and limits, and ordered row-group selection. Dynamic filters
+still prune row groups and filter rows on replay. Uncacheable splits,
+Iceberg, row index, zero pass cap, missing/nested columns, split-specific
+timestamp/decimal filters and unsupported pushdowns use the normal reader.
+
+Each hit copies the packed device data into ordinary scan output on the
+reader stream. The cache releases its pin after that copy, so downstream
+operators do not retain cache allocations. LRU eviction skips pinned
+entries; in-flight fills and pinned entries count against the same cap.
+Footers, page indexes and any I/O already started by prefetch are unchanged.
+
+Run the same ordered queries twice on the same workers to verify use. In
+TableScan runtime stats, the first run should report
+`cudfDecodedCacheMissPasses` and `cudfDecodedCacheInsertedPasses`, and the
+second `cudfDecodedCacheHitPasses` and `cudfDecodedCacheHitRows` on the
+allowlisted scans. Compare results and warm timings with the same workers
+and limits with `cudf.hive.decoded-cache-max-bytes=0`. A changed projection,
+predicate, row-group selection, or limit should miss. Rejection counters
+distinguish `cudfDecodedCacheRejectedPath`, `cudfDecodedCacheRejectedScan`,
+`cudfDecodedCacheRejectedBudget`, `cudfDecodedCacheRejectedMultiBatchPasses`
+and `cudfDecodedCacheRejectedAdmissions`; LRU and restore allocation failures
+report `cudfDecodedCacheEvictedPasses` and `cudfDecodedCacheRestoreFailures`.
+Pressure reclamation is separate: worker logs report `evictedPasses` and
+`evictedBytes` (packed device payload) on the first pressure eviction, at
+64-pass milestones, and in `Decoded device cache pressure totals` on teardown.
+These are worker-wide counts, not attributed to a TableScan.
+
 ### Testing Velox with cuDF
 
 Tests with Velox-cuDF can only be run on GPU-enabled hardware. The Velox-cuDF tests in [experimental/cudf/tests](https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/tests) include several types of tests:

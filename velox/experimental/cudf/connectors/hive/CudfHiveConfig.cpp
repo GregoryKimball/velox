@@ -21,10 +21,23 @@
 
 #include <cudf/types.hpp>
 
+#include <folly/String.h>
+
+#include <algorithm>
 #include <optional>
 
 namespace facebook::velox::cudf_velox::connector::hive {
 namespace {
+
+// Match normalized paths only. Do not let URI encoding or path traversal
+// broaden the operator's immutable-prefix assertion.
+bool isDecodedCachePath(std::string_view path) {
+  return (path.starts_with('/') || path.starts_with("s3://")) &&
+      path.find_first_of("%?#\\ \t\r\n") == std::string_view::npos &&
+      path.find("/../") == std::string_view::npos &&
+      path.find("/./") == std::string_view::npos && !path.ends_with("/..") &&
+      !path.ends_with("/.");
+}
 
 void checkTimestampUnit(cudf::type_id unit) {
   VELOX_USER_CHECK(
@@ -38,6 +51,38 @@ void checkTimestampUnit(cudf::type_id unit) {
 }
 
 } // namespace
+
+CudfHiveConfig::CudfHiveConfig(std::shared_ptr<const config::ConfigBase> config)
+    : config_(std::move(config)) {
+  VELOX_CHECK_NOT_NULL(
+      config_, "Config is null for CudfHiveConfig initialization");
+  const auto maxBytes = config_->get<int64_t>(kDecodedCacheMaxBytes, 0);
+  VELOX_USER_CHECK_GE(
+      maxBytes, 0, "{} must not be negative", kDecodedCacheMaxBytes);
+  decodedCacheMaxBytes_ = maxBytes;
+  decodedCacheCompress_ = config_->get<bool>(kDecodedCacheCompress, false);
+  folly::split(
+      ',',
+      config_->get<std::string>(kDecodedCacheImmutablePrefixes, ""),
+      decodedCacheImmutablePrefixes_,
+      true);
+  for (const auto& prefix : decodedCacheImmutablePrefixes_) {
+    VELOX_USER_CHECK(
+        isDecodedCachePath(prefix) && prefix.size() > 1 &&
+            prefix.ends_with('/') &&
+            (!prefix.starts_with("s3://") ||
+             prefix.find('/', 5) != std::string::npos),
+        "{} must contain absolute local or s3:// directory prefixes ending in '/'",
+        kDecodedCacheImmutablePrefixes);
+  }
+}
+
+bool CudfHiveConfig::isDecodedCacheImmutablePath(std::string_view path) const {
+  return isDecodedCachePath(path) &&
+      std::ranges::any_of(
+             decodedCacheImmutablePrefixes_,
+             [&](const auto& prefix) { return path.starts_with(prefix); });
+}
 
 std::size_t CudfHiveConfig::maxChunkReadLimit() const {
   // chunk read limit = 0 means no limit

@@ -19,37 +19,44 @@
 #include <atomic>
 #include <cinttypes>
 #include <cuda/stream>
+#include <deque>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/vector/TypeAliases.h"
 
 namespace facebook::velox::ucx_exchange {
 
-/// Struct that bundles a packed_table with the CUDA stream that was used
-/// to allocate its memory. This allows the receiver to reuse the same stream
-/// for subsequent operations on the data.
+class UcxExchangeSource;
+
+/// Struct that bundles received packed columns with the CUDA stream that was
+/// used to allocate their memory. This allows the receiver to reuse the same
+/// stream for subsequent operations on the data. The columns stay as they were
+/// received, possibly compressed, until UcxExchange restores them.
 struct PackedTableWithStream {
-  std::unique_ptr<cudf::packed_table> packedTable;
+  std::unique_ptr<cudf::packed_columns> packedColumns;
   cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
 
-  /// Logical rows in 'packedTable', as reported by the producer. Authoritative:
-  /// cudf::table_view::num_rows() derives the count from the columns and so
-  /// returns 0 for a table with none, which is what an exchange fragment with
-  /// an empty output layout sends. 32-bit because a cuDF table cannot hold more
-  /// rows than a cudf::size_type can index.
+  /// Logical rows in 'packedColumns', as reported by the producer.
+  /// Authoritative: cudf::table_view::num_rows() derives the count from the
+  /// columns and so returns 0 for a table with none, which is what an exchange
+  /// fragment with an empty output layout sends. 32-bit because a cuDF table
+  /// cannot hold more rows than a cudf::size_type can index.
   vector_size_t numRows{0};
 
   PackedTableWithStream() = default;
   PackedTableWithStream(
-      std::unique_ptr<cudf::packed_table>&& table,
+      std::unique_ptr<cudf::packed_columns>&& packed,
       cuda::stream_ref s,
       vector_size_t numRows)
-      : packedTable(std::move(table)), stream(s), numRows(numRows) {}
+      : packedColumns(std::move(packed)), stream(s), numRows(numRows) {}
 
-  /// Returns the size of the GPU data buffer, or 0 if packedTable is null.
+  /// Returns the size of the GPU data buffer, or 0 if packedColumns is null.
   size_t gpuDataSize() const {
-    return packedTable ? packedTable->data.gpu_data->size() : 0;
+    return packedColumns ? packedColumns->gpu_data->size() : 0;
   }
 };
 
@@ -57,9 +64,13 @@ using PackedTableWithStreamPtr = std::unique_ptr<PackedTableWithStream>;
 
 class UcxExchangeQueue {
  public:
-  explicit UcxExchangeQueue(int32_t numberOfConsumers)
-      : numberOfConsumers_{numberOfConsumers} {
+  explicit UcxExchangeQueue(
+      int32_t numberOfConsumers,
+      int64_t receiveQueueBytes = 0)
+      : numberOfConsumers_{numberOfConsumers},
+        receiveQueueBytes_{receiveQueueBytes} {
     VELOX_CHECK_GE(numberOfConsumers, 1);
+    VELOX_CHECK_GE(receiveQueueBytes, 0);
   }
 
   ~UcxExchangeQueue() {
@@ -101,7 +112,8 @@ class UcxExchangeQueue {
   /// data arrives. If no more data is expected, sets 'atEnd' to true. Returns
   /// one PackedTableWithStream if data is available.
   /// It's possible that the same consumer is already waiting for data. In this
-  /// case, a stalePromise is returned which needs to be cleaned up.
+  /// case, a stalePromise is returned which needs to be cleaned up. A null
+  /// 'future' does not wait and registers no promise.
   PackedTableWithStreamPtr dequeueLocked(
       int consumerId,
       bool* atEnd,
@@ -114,12 +126,64 @@ class UcxExchangeQueue {
     return size_.load(std::memory_order_relaxed);
   }
 
-  /// Returns the total bytes held by packed tables in 'this'.
+  /// Tests the same pressure conditions for dormancy and wakeup. A paused
+  /// source observes the lower page threshold; the byte threshold is shared.
+  /// This is the early check before reading remote metadata. The size-aware
+  /// check before allocating also counts in-flight bytes. Requires 'mutex_'.
+  bool shouldPauseReceiveLocked(bool paused) const {
+    return size() >
+        (paused ? kBackpressureLowWaterMark : kBackpressureHighWaterMark) ||
+        (receiveQueueBytes_ > 0 && totalBytes_ >= receiveQueueBytes_);
+  }
+
+  bool hasReceiveBudget() const {
+    return receiveQueueBytes_ > 0;
+  }
+
+  /// Admit known-size remote receives in FIFO order, reserving their bytes.
+  /// An intra-node pull has no receive allocation (nullopt), but joins the
+  /// same FIFO so repeated pulls cannot keep an oversized remote page waiting.
+  /// 'waiting' is owned by the calling source's progress thread.
+  bool reserveReceive(
+      UcxExchangeSource& source,
+      std::optional<int64_t> bytes,
+      bool& waiting);
+  void cancelReceiveWait(UcxExchangeSource& source);
+  void notifyReceiveWaiter();
+
+  /// Release a reservation after the receive buffer is discarded.
+  void releaseReceive(int64_t bytes);
+
+  /// Release a reservation converted to queued bytes under the same lock.
+  void releaseReceiveLocked(int64_t bytes) {
+    VELOX_DCHECK_GE(inFlightBytes_, bytes);
+    inFlightBytes_ -= bytes;
+  }
+
+  int64_t inFlightBytesLocked() const {
+    return inFlightBytes_;
+  }
+
+  size_t numReceiveWaitersLocked() const {
+    return receiveWaiters_.size();
+  }
+
+  // Requires 'mutex_'.
+  void recordReceiveStallLocked() {
+    ++receiveStalls_;
+  }
+
+  int64_t receiveStallsLocked() const {
+    return receiveStalls_;
+  }
+
+  /// Returns the total bytes held by packed tables in 'this'. Requires
+  /// 'mutex_'.
   int64_t totalBytes() const {
     return totalBytes_;
   }
 
-  /// Returns the maximum value of total bytes.
+  /// Returns the maximum value of total bytes. Requires 'mutex_'.
   uint64_t peakBytes() const {
     return peakBytes_;
   }
@@ -145,6 +209,17 @@ class UcxExchangeQueue {
   void close();
 
  private:
+  static constexpr int32_t kBackpressureHighWaterMark = 32;
+  static constexpr int32_t kBackpressureLowWaterMark = 16;
+
+  bool receiveFitsLocked(std::optional<int64_t> bytes, bool waiting) const;
+
+  struct ReceiveWaiter {
+    std::weak_ptr<UcxExchangeSource> source;
+    std::optional<int64_t> bytes;
+    bool notified{false};
+  };
+
   // Publishes the depth of 'queue_' to 'size_'. Call with 'mutex_' held after
   // every mutation of 'queue_'.
   void publishSizeLocked() {
@@ -152,7 +227,11 @@ class UcxExchangeQueue {
   }
 
   std::vector<ContinuePromise> closeLocked() {
+    if (hasReceiveBudget()) {
+      atEnd_ = true;
+    }
     queue_.clear();
+    totalBytes_ = 0;
     publishSizeLocked();
     return clearAllPromisesLocked();
   }
@@ -198,6 +277,7 @@ class UcxExchangeQueue {
   }
 
   const int32_t numberOfConsumers_;
+  const int64_t receiveQueueBytes_;
 
   int numCompleted_{0};
   int numSources_{0};
@@ -207,9 +287,7 @@ class UcxExchangeQueue {
   std::mutex mutex_;
   std::deque<PackedTableWithStreamPtr> queue_;
   // Depth of 'queue_', maintained under 'mutex_' so that size() and empty() can
-  // be read without it. The Communicator progress thread polls the depth on
-  // every UcxExchangeSource::process() call to decide backpressure, and taking
-  // 'mutex_' there would contend with dequeueLocked() on the driver threads.
+  // be read without it.
   // Reading queue_.size() unlocked is not an option: std::deque computes it by
   // subtracting iterators over the node map, so a concurrent push_back or
   // pop_front that crosses a node boundary can yield an arbitrary value.
@@ -222,6 +300,12 @@ class UcxExchangeQueue {
   std::string error_;
   // Total size of packed tables in queue.
   int64_t totalBytes_{0};
+  // Opt-in admission state, guarded by mutex_. No waiters are allocated
+  // when only count backpressure is enabled.
+  std::list<ReceiveWaiter> receiveWaiters_;
+  int64_t inFlightBytes_{0};
+  // Number of times a source went dormant due to receive backpressure.
+  int64_t receiveStalls_{0};
   // Number of packed tables received.
   int64_t receivedTables_{0};
   // Total size of packed tables received. Used to calculate an average

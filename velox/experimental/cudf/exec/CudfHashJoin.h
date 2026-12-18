@@ -36,9 +36,13 @@
 #include <cudf/join/hash_join.hpp>
 #include <cudf/table/table.hpp>
 
+#include <rmm/device_uvector.hpp>
+
 #include <cuda/stream>
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
@@ -65,6 +69,12 @@ class CudfHashJoinBuild : public CudfJoinBuild {
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
+  // Builds an exact replacement predicate or pruning bounds for the join keys.
+  CudfHashJoinFilters makeIntegerDynamicFilters(
+      const std::vector<std::unique_ptr<cudf::table>>& tables,
+      const std::vector<cudf::size_type>& buildKeyIndices,
+      cuda::stream_ref stream);
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
 };
 
@@ -122,6 +132,9 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   void doClose() override;
 
  private:
+  // Publishes build-side filters through the existing Driver protocol.
+  void pushdownDynamicFilters();
+
   std::shared_ptr<const core::HashJoinNode> joinNode_;
   /** @brief Hash tables and join objects received from build operator */
   std::optional<CudfHashJoinBuildData> hashObject_;
@@ -155,6 +168,11 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   std::vector<cudf::size_type> leftKeyIndices_;
   /** @brief Column indices for join keys in right (build) table */
   std::vector<cudf::size_type> rightKeyIndices_;
+  // Preserves the join key order expected by Driver::pushdownFilters().
+  std::vector<column_index_t> probeKeyChannels_;
+
+  // The exact pushed filter can replace an inner or left semi filter join.
+  bool canReplaceWithDynamicFilter_{false};
   CudfJoinOutputLayout outputLayout_;
   bool finished_{false};
 
@@ -198,6 +216,42 @@ class CudfHashJoinProbe : public CudfOperatorBase {
     std::unique_ptr<cudf::table> table;
     vector_size_t numRows;
   };
+
+  struct GatherSizing {
+    uint64_t bytesPerRow{0};
+    cudf::size_type maxRows{0};
+  };
+
+  // Only used for opt-in bounded inner joins. input_ and the join bridge
+  // keep the tables viewed by this state alive while it is being drained.
+  struct BoundedProbe {
+    std::vector<ColumnOrView> precomputed;
+    cudf::table_view extendedProbe;
+    GatherSizing probeSizing;
+    size_t buildIndex{0};
+    cudf::join_partition_context partition{nullptr, 0, 0};
+    std::vector<cudf::size_type> rangeEnds;
+    size_t nextRange{0};
+    std::unique_ptr<rmm::device_uvector<cudf::size_type>> probeIndices;
+    std::unique_ptr<rmm::device_uvector<cudf::size_type>> buildIndices;
+    size_t offset{0};
+    size_t gatherRows{0};
+  };
+
+  int64_t boundedOutputBytes_{0};
+  cudf::size_type boundedOutputRows_{0};
+  cudf::size_type boundedIndexPairs_{0};
+  std::optional<BoundedProbe> boundedProbe_;
+  std::vector<std::optional<GatherSizing>> boundedBuildSizing_;
+
+  static GatherSizing gatherSizing(
+      cudf::table_view table,
+      cudf::size_type maxRows,
+      cuda::stream_ref stream);
+
+  RowVectorPtr boundedInnerOutput(
+      cudf::table_view probeView,
+      cuda::stream_ref stream);
 
   /**
    * @brief Appends the probe-side columns that the AST filter reads but cannot

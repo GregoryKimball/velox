@@ -14,6 +14,7 @@
 
 add_executable(
   ucx_exchange_test
+  ExchangeCompressionTest.cpp
   UcxOutputQueueManagerTest.cpp
   UcxPartitionedOutputTest.cpp
   UcxExchangeTest.cpp

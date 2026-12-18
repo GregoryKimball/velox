@@ -15,10 +15,13 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 #include "velox/experimental/cudf/exec/CudfConversion.h"
 #include "velox/experimental/cudf/exec/CudfHashJoin.h"
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOperator.h"
+#include "velox/experimental/cudf/exec/CudfWindow.h"
 #include "velox/experimental/cudf/exec/GpuCapabilities.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/OperatorAdapters.h"
@@ -29,11 +32,14 @@
 #include "velox/experimental/cudf/expression/ExpressionEvaluator.h"
 #include "velox/experimental/cudf/expression/JitExpression.h"
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
+#include "velox/experimental/ucx-exchange/ExchangeCompression.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #endif
 
 #include "folly/Conv.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/core/QueryConfig.h"
+#include "velox/exec/FilterProject.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
 
@@ -41,6 +47,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda.h>
+
+#include <tuple>
 
 static const std::string kCudfAdapterName = "cuDF";
 
@@ -92,6 +100,9 @@ bool CompileState::compile(bool allowCpuFallback) {
 
   bool replacementsMade = false;
   auto ctx = driver_.driverCtx();
+  const bool rankFilterEnabled = ctx->queryConfig().get<bool>(
+      CudfConfig::kCudfWindowRankFilterEnabled,
+      CudfConfig::getInstance().windowRankFilterEnabled);
 
   // Use adapter registry for GPU Operator Replacement
   auto& registry = OperatorAdapterRegistry::getInstance();
@@ -255,6 +266,18 @@ bool CompileState::compile(bool allowCpuFallback) {
             "Adapter replaced an operator with nothing: {}",
             adapter->name());
         for (auto& r : replacements) {
+          // Inspect the actual next operator before replacement, including the
+          // filter inside a fused FilterProject. Do not remove or rewrite it.
+          if (auto* window = rankFilterEnabled ? r->as<CudfWindow>() : nullptr;
+              window && operatorIndex + 1 < operators.size() &&
+              opProps[operatorIndex + 1].eligibleToRunOnGpu() &&
+              opProps[operatorIndex + 1].eligibleToAcceptGpuInput()) {
+            if (auto* next =
+                    operators[operatorIndex + 1]->as<exec::FilterProject>();
+                next && next->filterNode()) {
+              window->maybePushRankFilter(*next->filterNode());
+            }
+          }
           replaceOp.push_back(std::move(r));
         }
       }
@@ -440,6 +463,16 @@ void registerCudf() {
     return;
   }
 
+  const auto& config = CudfConfig::getInstance();
+  const auto& mrMode = config.memoryResource;
+  const auto& outputMrMode = config.outputMemoryResource;
+  if (config.decodedCachePressureHighBytes != 0) {
+    VELOX_USER_CHECK(
+        mrMode == "async" && (outputMrMode.empty() || outputMrMode == "async"),
+        "{} requires async compute and output memory resources",
+        CudfConfig::kCudfDecodedCachePressureHighBytes);
+  }
+
   // Register operator adapters
   registerAllOperatorAdapters();
 
@@ -462,20 +495,24 @@ void registerCudf() {
   // only means something relative to the device it will live on.
   initializeGpuCapabilities(contextDevice);
 
-  const std::string mrMode = CudfConfig::getInstance().memoryResource;
   auto base = cudf_velox::createMemoryResource(
-      mrMode, CudfConfig::getInstance().memoryPercent);
+      mrMode, config.memoryPercent, config.managedOverflowMaxBytes);
+  if (config.decodedCachePressureHighBytes != 0) {
+    // Both compute and output share this resource. Keep the guard outside
+    // the async allocator so reclamation finishes before its allocation call.
+    base = connector::hive::CudfDecodedPassCache::guardQueryResource(
+        std::move(base), config.decodedCachePressureHighBytes);
+  }
   // Wrap the device resource in a statistics adaptor so that
   // cudfAllocatedBytes() can report live device memory.
   statsMr_.emplace(std::move(base));
   mr_ = statsMr_.value();
   cudf::set_current_device_resource(mr_.value());
 
-  const auto& outputMrMode = CudfConfig::getInstance().outputMemoryResource;
   if (!outputMrMode.empty() && outputMrMode != mrMode) {
     outputStatsMr_.emplace(
         cudf_velox::createMemoryResource(
-            outputMrMode, CudfConfig::getInstance().memoryPercent));
+            outputMrMode, config.memoryPercent, config.managedOverflowMaxBytes));
     output_mr_ = outputStatsMr_.value();
   } else {
     output_mr_ = mr_;
@@ -514,6 +551,10 @@ void unregisterCudf() {
   // CudfConfig::exchange was set when registerCudf() ran.
   ucx_exchange::unregisterUcxTransports();
 #endif
+  // Free the pinned buffers of copies from the async data cache to the GPU
+  // while CUDA is still usable.
+  connector::hive::freeCachingDataSourceBuffers();
+  connector::hive::CudfDecodedPassCache::clear();
   // Reset the any_resource copies before the adaptors they were copied from,
   // so that the wrapped upstream resources are released here.
   output_mr_.reset();
@@ -539,10 +580,73 @@ CudfConfig& CudfConfig::getInstance() {
   return instance;
 }
 
+int64_t CudfConfig::ucxPressureChunkBytesForQuery(
+    const core::QueryConfig& config) {
+  const auto bytes = config.get<int64_t>(
+      kUcxPressureChunkBytes, getInstance().ucxPressureChunkBytes);
+  VELOX_USER_CHECK_GE(
+      bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
+  return bytes;
+}
+
+int64_t CudfConfig::ucxReceiveQueueBytesForQuery(
+    const core::QueryConfig& config) const {
+  const auto bytes =
+      config.get<int64_t>(kUcxReceiveQueueBytes, ucxReceiveQueueBytes);
+  VELOX_USER_CHECK_GE(
+      bytes, 0, "{} must be non-negative", kUcxReceiveQueueBytes);
+  return bytes;
+}
+
+bool CudfConfig::ucxDecodeAheadForQuery(const core::QueryConfig& config) const {
+  return config.get<bool>(
+      kUcxDecodeAhead,
+      ucxDecodeAhead.value_or(
+          config.get<int64_t>(kUcxPressureChunkBytes, ucxPressureChunkBytes) ==
+          0));
+}
+
 void CudfConfig::initialize(
     std::unordered_map<std::string, std::string>&& config) {
   if (config.find(kCudfEnabled) != config.end()) {
     enabled = folly::to<bool>(config[kCudfEnabled]);
+  }
+  if (auto it = config.find(kCudfDynamicFilterEnabled); it != config.end()) {
+    dynamicFilterEnabled = folly::to<bool>(it->second);
+  }
+  if (auto it = config.find(kCudfDynamicFilterMaxDistinctKeys);
+      it != config.end()) {
+    const auto limit = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        limit.hasValue() && limit.value() >= 0,
+        "{} must be a non-negative integer: {}",
+        kCudfDynamicFilterMaxDistinctKeys,
+        it->second);
+    dynamicFilterMaxDistinctKeys = limit.value();
+  }
+  if (auto it = config.find(kCudfJoinOutputBatchBytes); it != config.end()) {
+    joinOutputBatchBytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(
+        joinOutputBatchBytes,
+        0,
+        "{} must be non-negative",
+        kCudfJoinOutputBatchBytes);
+  }
+  if (auto it = config.find(kCudfJoinOutputBatchRows); it != config.end()) {
+    joinOutputBatchRows = folly::to<int32_t>(it->second);
+    VELOX_USER_CHECK_GT(
+        joinOutputBatchRows,
+        0,
+        "{} must be positive",
+        kCudfJoinOutputBatchRows);
+  }
+  if (auto it = config.find(kCudfJoinMaxPairsPerBatch); it != config.end()) {
+    joinMaxPairsPerBatch = folly::to<int32_t>(it->second);
+    VELOX_USER_CHECK_GT(
+        joinMaxPairsPerBatch,
+        0,
+        "{} must be positive",
+        kCudfJoinMaxPairsPerBatch);
   }
   if (config.find(kCudfDebugEnabled) != config.end()) {
     debugEnabled = folly::to<bool>(config[kCudfDebugEnabled]);
@@ -552,6 +656,23 @@ void CudfConfig::initialize(
   }
   if (config.find(kCudfMemoryPercent) != config.end()) {
     memoryPercent = folly::to<int32_t>(config[kCudfMemoryPercent]);
+  }
+  if (auto it = config.find(kCudfManagedOverflowMaxBytes); it != config.end()) {
+    const auto limit = folly::tryTo<int64_t>(it->second);
+    VELOX_USER_CHECK(
+        limit.hasValue() && limit.value() >= 0,
+        "{} must be a non-negative byte count",
+        kCudfManagedOverflowMaxBytes);
+    managedOverflowMaxBytes = limit.value();
+  }
+  if (auto it = config.find(kCudfDecodedCachePressureHighBytes);
+      it != config.end()) {
+    const auto limit = folly::tryTo<int64_t>(it->second);
+    VELOX_USER_CHECK(
+        limit.hasValue() && limit.value() >= 0,
+        "{} must be a non-negative byte count",
+        kCudfDecodedCachePressureHighBytes);
+    decodedCachePressureHighBytes = limit.value();
   }
   if (config.find(kCudfOutputMr) != config.end()) {
     outputMemoryResource = config[kCudfOutputMr];
@@ -590,6 +711,45 @@ void CudfConfig::initialize(
     streamingGroupbyCapacityMultiplier =
         folly::to<double>(config[kCudfStreamingGroupbyCapacityMultiplier]);
   }
+  if (auto it = config.find(kCudfFinalGroupbyPartitions); it != config.end()) {
+    const auto count = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        count.hasValue() && count.value() >= 1 &&
+            count.value() <= kMaxFinalGroupbyPartitions,
+        "{} must be an integer in [1, {}]: {}",
+        kCudfFinalGroupbyPartitions,
+        kMaxFinalGroupbyPartitions,
+        it->second);
+    finalGroupbyPartitions = count.value();
+  }
+  for (const auto& [key, target, minimum] :
+       {std::tuple{
+            kCudfFinalGroupbySpillBytes, &finalGroupbySpillBytes, int64_t{0}},
+        std::tuple{
+            kCudfFinalGroupbySpillHostLimitBytes,
+            &finalGroupbySpillHostLimitBytes,
+            int64_t{1}}}) {
+    if (auto it = config.find(key); it != config.end()) {
+      const auto bytes = folly::tryTo<int64_t>(it->second);
+      VELOX_USER_CHECK(
+          bytes.hasValue() && bytes.value() >= minimum,
+          "{} must be an integer >= {}: {}",
+          key,
+          minimum,
+          it->second);
+      *target = bytes.value();
+    }
+  }
+  if (auto it = config.find(kCudfPartialGroupbyPreflushBytes);
+      it != config.end()) {
+    const auto bytes = folly::tryTo<int64_t>(it->second);
+    VELOX_USER_CHECK(
+        bytes.hasValue() && bytes.value() >= 0,
+        "{} must be a non-negative integer: {}",
+        kCudfPartialGroupbyPreflushBytes,
+        it->second);
+    partialGroupbyPreflushBytes = bytes.value();
+  }
   if (config.find(kCudfFunctionNamePrefix) != config.end()) {
     functionNamePrefix = config[kCudfFunctionNamePrefix];
   }
@@ -625,11 +785,71 @@ void CudfConfig::initialize(
     partitionedOutputBatchRows =
         folly::to<int64_t>(config[kUcxPartitionedOutputBatchRows]);
   }
+  if (const auto it = config.find(kUcxPressureChunkBytes); it != config.end()) {
+    const auto bytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(
+        bytes, 0, "{} must be non-negative", kUcxPressureChunkBytes);
+    ucxPressureChunkBytes = bytes;
+  }
+  if (const auto it = config.find(kUcxRetryUnpublishedOutput);
+      it != config.end()) {
+    ucxRetryUnpublishedOutput = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kUcxReceiveQueueBytes); it != config.end()) {
+    const auto bytes = folly::to<int64_t>(it->second);
+    VELOX_USER_CHECK_GE(
+        bytes, 0, "{} must be non-negative", kUcxReceiveQueueBytes);
+    ucxReceiveQueueBytes = bytes;
+  }
+  if (const auto it = config.find(kUcxDecodeAhead); it != config.end()) {
+    ucxDecodeAhead = folly::to<bool>(it->second);
+  }
+  if (config.find(kCudfKvikioCacheCopyThreads) != config.end()) {
+    const auto threads =
+        folly::to<int32_t>(config[kCudfKvikioCacheCopyThreads]);
+    VELOX_USER_CHECK_GT(
+        threads, 0, "{} must be positive", kCudfKvikioCacheCopyThreads);
+    kvikioCacheCopyThreads = threads;
+  }
+#ifdef VELOX_ENABLE_UCX_EXCHANGE
+  if (config.find(kUcxExchangeCompression) != config.end()) {
+    const auto& value = config.at(kUcxExchangeCompression);
+    ucx_exchange::parseExchangeCompression(value);
+    exchangeCompression = value;
+  }
+#endif
   if (config.find(kCudfLogFallback) != config.end()) {
     logFallback = folly::to<bool>(config[kCudfLogFallback]);
   }
   if (config.find(kCudfTopNBatchSize) != config.end()) {
     topNBatchSize = folly::to<int32_t>(config[kCudfTopNBatchSize]);
+  }
+  if (const auto it = config.find(kCudfTopNResortCandidates); it != config.end()) {
+    topNResortCandidates = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kCudfTopNTraceNodeId); it != config.end()) {
+    topNTraceNodeId = it->second;
+  }
+  if (auto it = config.find(kCudfWindowRankOutputBatchRows);
+      it != config.end()) {
+    const auto rows = folly::tryTo<int32_t>(it->second);
+    VELOX_USER_CHECK(
+        rows.hasValue() && rows.value() >= 0,
+        "{} must be a non-negative 32-bit integer: {}",
+        kCudfWindowRankOutputBatchRows,
+        it->second);
+    windowRankOutputBatchRows = rows.value();
+  }
+  if (const auto it = config.find(kCudfWindowRankKeysOnlyEnabled);
+      it != config.end()) {
+    windowRankKeysOnlyEnabled = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kCudfWindowRankFilterEnabled);
+      it != config.end()) {
+    windowRankFilterEnabled = folly::to<bool>(it->second);
+  }
+  if (const auto it = config.find(kCudfWindowCpuFallback); it != config.end()) {
+    windowCpuFallback = folly::to<bool>(it->second);
   }
   if (config.find(kCudfTimestampUnit) != config.end()) {
     const auto& unit = config[kCudfTimestampUnit];

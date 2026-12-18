@@ -70,6 +70,7 @@ class UcxExchangeSource
     WaitingForHandshakeResponse,
     ReadyToReceive,
     WaitingForMetadata,
+    WaitingForReceiveCapacity,
     WaitingForData,
     WaitingForIntraNodeData,
     Done,
@@ -107,14 +108,12 @@ class UcxExchangeSource
     registered_.store(true, std::memory_order_release);
   }
 
-  /// @brief Called by UcxExchangeClient::next() on the consumer (driver)
-  /// thread to wake up this source after it went dormant due to backpressure.
-  /// Uses CAS to ensure exactly one wake-up per dormant period.
-  void resumeFromBackpressure();
+  /// Claims a dormant source for wakeup. The caller must hold the queue lock
+  /// and have checked that the queue is ready to resume paused sources.
+  bool clearBackpressureLocked();
 
-  // Backpressure thresholds. Public so UcxExchangeClient can use them.
-  static constexpr int32_t kBackpressureHighWaterMark = 32;
-  static constexpr int32_t kBackpressureLowWaterMark = 16;
+  /// Schedules a claimed wakeup outside the queue lock.
+  void resumeFromBackpressure();
 
   // Returns runtime statistics. ExchangeSource is expected to report
   // background CPU time by including a runtime metric named
@@ -143,10 +142,15 @@ class UcxExchangeSource
 
  private:
   struct DataAndMetadata {
+    ~DataAndMetadata();
+
     MetadataMsg metadata;
     std::unique_ptr<rmm::device_buffer> dataBuf;
     cuda::stream_ref stream{
         cudaStream_t{cudaStreamDefault}}; // The stream used to allocate dataBuf
+    // Own the reservation until enqueue or until UCXX lets go of the receive
+    // buffer, even if the source is already closed.
+    std::shared_ptr<UcxExchangeQueue> reservation;
   };
 
   /// @brief The constructor is private in order to ensure that exchange sources
@@ -174,7 +178,9 @@ class UcxExchangeSource
   std::shared_ptr<UcxExchangeSource> getSelfPtr();
 
   // Put the received data into the exchange queue.
-  void enqueue(PackedTableWithStreamPtr data);
+  void enqueue(
+      PackedTableWithStreamPtr data,
+      DataAndMetadata* received = nullptr);
 
   /// @brief Sets the endpoint for this receiver.
   void setEndpoint(std::shared_ptr<EndpointRef> endpointRef);
@@ -194,6 +200,14 @@ class UcxExchangeSource
   /// @param status indication by transport layer of transfer status
   /// @param arg the serialized form of the metadata
   void onMetadata(ucs_status_t status, std::shared_ptr<void> arg);
+
+  void receiveData(
+      const std::shared_ptr<DataAndMetadata>& ptr,
+      ReceiverState previousState);
+  void failReceive(std::string_view error);
+
+  template <auto callback>
+  auto makeReceiveCallback();
 
   /// @brief Called by the transport layer when data is available
   /// @param status indication by transport layer of transfer status
@@ -284,10 +298,13 @@ class UcxExchangeSource
   /// When true, intra-node transfer optimizations bypass UCXX transfers.
   bool isIntraNodeTransfer_{false};
 
-  // Backpressure: when queue exceeds kBackpressureHighWaterMark, the source
-  // goes dormant. The consumer thread wakes it via resumeFromBackpressure()
-  // when the queue drains to kBackpressureLowWaterMark.
-  std::atomic<bool> backpressureActive_{false};
+  // Guarded by queue_->mutex(). A dequeue claims the wakeup under the same
+  // lock as declaring dormancy.
+  bool backpressureActive_{false};
+
+  // Progress-thread only. Deferred metadata has no device allocation.
+  std::shared_ptr<DataAndMetadata> pendingData_;
+  bool waitingForCapacity_{false};
 
   // Some metrics/counters:
   UcxExchangeMetrics metrics_;

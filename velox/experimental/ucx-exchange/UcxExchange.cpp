@@ -15,7 +15,11 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/common/Casts.h"
+#include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
+
+#include <variant>
 
 using facebook::velox::exec::Operator;
 using facebook::velox::exec::RemoteConnectorSplit;
@@ -45,6 +49,9 @@ UcxExchange::UcxExchange(
           fmt::format("[{}]", planNode->id())),
       preferredOutputBatchBytes_{
           driverCtx->queryConfig().preferredOutputBatchBytes()},
+      compression_{exchangeCompression(driverCtx->queryConfig())},
+      decodeAhead_{CudfConfig::getInstance().ucxDecodeAheadForQuery(
+          driverCtx->queryConfig())},
       processSplits_{driverCtx->driverId == 0},
       pipelineId_{driverCtx->pipelineId},
       driverId_{driverCtx->driverId},
@@ -116,7 +123,7 @@ void UcxExchange::getSplits(ContinueFuture* future) {
 
 BlockingReason UcxExchange::isBlocked(ContinueFuture* future) {
   VELOX_NVTX_OPERATOR_FUNC_RANGE();
-  if (currentData_ || atEnd_) {
+  if (currentData_ || next_ || atEnd_) {
     return BlockingReason::kNotBlocked;
   }
 
@@ -140,7 +147,11 @@ BlockingReason UcxExchange::isBlocked(ContinueFuture* future) {
       operatorCtx_->task()->splitsFinished(
           planNodeId(), *operatorCtx_->driverCtx());
     }
-    recordExchangeClientStats();
+    // The queue counters are cumulative. Snapshot at EOS or close, not on
+    // every page, to keep metric collection off the receive hot path.
+    if (atEnd_) {
+      recordExchangeClientStats();
+    }
     return BlockingReason::kNotBlocked;
   }
 
@@ -160,46 +171,77 @@ BlockingReason UcxExchange::isBlocked(ContinueFuture* future) {
 }
 
 bool UcxExchange::isFinished() {
-  return atEnd_ && !currentData_;
+  return atEnd_ && !currentData_ && !next_;
+}
+
+UcxExchange::RestoredData UcxExchange::restore(PackedTableWithStreamPtr data) {
+  const auto receivedBytes = data->gpuDataSize();
+  return RestoredData{
+      restoreExchangePayload(
+          std::move(*data->packedColumns),
+          compression_,
+          data->stream,
+          get_output_mr()),
+      data->stream,
+      data->numRows,
+      receivedBytes};
 }
 
 RowVectorPtr UcxExchange::getOutputFromPackedTable() {
-  if (!currentData_) {
+  if (!next_ && !currentData_) {
     return nullptr;
   }
 
-  // Get the packed_table and stream from the PackedTableWithStream
-  PackedTableWithStream& data = *currentData_;
+  // Restore here rather than on the UCX progress thread, so that an error fails
+  // the query and decoding does not delay transfers. A table that the previous
+  // call took ahead is already restored.
+  RestoredData data =
+      next_ ? std::move(*next_) : restore(std::move(currentData_));
+  next_.reset();
+  currentData_.reset();
+
+  // Take the next queued table, if one has arrived, and start restoring it on
+  // its own stream before handing this one on. Do not wait for one. An end of
+  // stream is left for isBlocked() to see again, which reports the splits
+  // finished.
+  // Pressure mode restores only the page being returned. It never gates
+  // progress on the lifetime of vectors already handed to downstream
+  // operators: those operators may retain every input until EOS.
+  if (decodeAhead_ && !atEnd_) {
+    bool atEnd{false};
+    if (auto nextData = exchangeClient_->next(driverId_, &atEnd, nullptr)) {
+      next_ = restore(std::move(nextData));
+    }
+  }
+
   // The producer's count, not table.num_rows(): a packed table with no columns
   // reports zero rows however many it holds, which is what an exchange
   // fragment with an empty output layout sends.
   const auto numRows = data.numRows;
-  const auto& tableView = data.packedTable->table;
+  // Both CudfVector constructors take the restored table without copying its
+  // data.
+  auto result = std::visit(
+      [&](auto&& table) {
+        return std::make_shared<cudf_velox::CudfVector>(
+            pool(), outputType_, numRows, std::move(table), data.stream);
+      },
+      std::move(data.table));
+  const auto tableView = result->getTableView();
   VELOX_CHECK(
       tableView.num_columns() == 0 || tableView.num_rows() == numRows,
       "Row count from the exchange disagrees with the received table: {} vs. {}",
       numRows,
       tableView.num_rows());
-  auto gpuDataSize = data.gpuDataSize();
 
   if (numRows == 0) {
     // An empty page carries no rows to hand on, and Operator::getOutput() must
     // never return an empty vector. Drop it and let the next isBlocked() fetch
     // the following page or reach the end of the stream. Producers do not
     // enqueue empty pages, so this is a defence rather than a live path.
-    currentData_.reset();
     return nullptr;
   }
 
-  // Use the stream that was allocated in UcxExchangeSource::onMetadata
-  // and the packed_table constructor of CudfVector to avoid copying data.
-  auto result = std::make_shared<cudf_velox::CudfVector>(
-      pool(), outputType_, numRows, std::move(data.packedTable), data.stream);
-
-  recordInputStats(gpuDataSize, result);
-  // free the memory owned by PackedTableWithStream and set it to nullptr;
-  currentData_.reset();
-
+  recordInputStats(data.receivedBytes, result);
   return result;
 }
 
@@ -224,6 +266,7 @@ void UcxExchange::close() {
   closed_ = true;
   SourceOperator::close();
   currentData_.reset();
+  next_.reset();
   if (exchangeClient_) {
     recordExchangeClientStats();
   }
@@ -237,8 +280,8 @@ void UcxExchange::recordExchangeClientStats() {
     return;
   }
 
-  auto lockedStats = stats_.wlock();
   const auto exchangeClientStats = exchangeClient_->stats();
+  auto lockedStats = stats_.wlock();
   for (const auto& [name, value] : exchangeClientStats) {
     lockedStats->runtimeStats.erase(name);
     lockedStats->runtimeStats.insert({name, value});

@@ -359,8 +359,10 @@ struct PushdownFilters {
   /// merge them in different drivers.
   folly::F14FastMap<column_index_t, common::FilterPtr> filters;
 
-  /// Indices added here will never be removed.
-  folly::F14FastSet<column_index_t> dynamicFilteredColumns;
+  /// A channel initially takes the mode of its first dynamic predicate.
+  /// Once a row filter is required, subsequent bounds cannot relax it.
+  folly::F14FastMap<column_index_t, connector::DynamicFilterMode>
+      dynamicFilterModes;
 
   /// Whether static filters has been added to filters.  This only needs to be
   /// done once per node by the first driver.
@@ -484,7 +486,9 @@ class Driver : public std::enable_shared_from_this<Driver> {
   int pushdownFilters(
       Operator* filterSource,
       const std::vector<column_index_t>& channels,
-      const std::function<common::FilterPtr(column_index_t)>& makeFilter);
+      const std::function<common::FilterPtr(column_index_t)>& makeFilter,
+      connector::DynamicFilterMode mode =
+          connector::DynamicFilterMode::kFilterRows);
 
   int operatorIndex(const Operator* op) const;
 

@@ -763,6 +763,10 @@ cudf::ast::expression const& createAstFromSubfieldFilterImpl(
   auto mr = get_temp_mr();
 
   switch (filter.kind()) {
+    case common::FilterKind::kAlwaysFalse: {
+      return createAlwaysFalseExpr(columnRef, tree);
+    }
+
     case common::FilterKind::kBigintRange: {
       auto const& columnType = inputRowSchema->childAt(columnIndex);
       const auto decimalType =
@@ -1010,6 +1014,7 @@ bool canCreateAstFromSubfieldFilter(
   }
   // Lists the kinds createAstFromSubfieldFilterImpl() converts.
   switch (filter.kind()) {
+    case common::FilterKind::kAlwaysFalse:
     case common::FilterKind::kBigintRange:
     case common::FilterKind::kHugeintRange:
     case common::FilterKind::kBigintValuesUsingHashTable:

@@ -116,6 +116,155 @@ TEST_F(HashJoinTest, countStarOverInnerJoinWithZeroColumnOutput) {
   AssertQueryBuilder(plan).assertResults(expected);
 }
 
+TEST_F(HashJoinTest, boundedInnerJoinGatherWithStringsAndNulls) {
+  using cudf_velox::CudfConfig;
+  const auto probe = makeRowVector(
+      {"k", "p"},
+      {makeNullableFlatVector<int32_t>({7, 8, 7, std::nullopt, 9, 8, 10}),
+       makeNullableFlatVector<std::string>(
+           {std::string(80, 'p'),
+            std::nullopt,
+            "",
+            "null key",
+            "no match",
+            "pear",
+            "grape"})});
+  const auto build = makeRowVector(
+      {"u_k", "b"},
+      {makeNullableFlatVector<int32_t>({7, 7, 7, 7, 7, 8, 8, 10, std::nullopt}),
+       makeNullableFlatVector<std::string>(
+           {std::string(40, 'b'),
+            "",
+            "x",
+            std::nullopt,
+            "z",
+            "short",
+            std::nullopt,
+            "last",
+            "null key"})});
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {build});
+
+  core::PlanNodeId joinId;
+  PlanBuilder builder;
+  auto plan = builder.values({probe})
+                  .hashJoin(
+                      {"k"},
+                      {"u_k"},
+                      builder.newPlan().values({build}).planNode(),
+                      "",
+                      {"b", "p", "k"})
+                  .capturePlanNodeId(joinId)
+                  .planNode();
+  const auto query = "SELECT b, p, k FROM t JOIN u ON k = u_k";
+  const auto eager = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                         .maxDrivers(1)
+                         .assertResults(query);
+  const auto eagerStats = PlanNodeStats::extract(eager->taskStats(), joinId);
+  EXPECT_EQ(eagerStats.outputVectors, 1);
+  EXPECT_EQ(eagerStats.customStats.count("boundedJoinIndexPairs"), 0);
+
+  // Match counts per probe row are 5, 2, 5, 0, 0, 2, 1. A hot probe row
+  // exceeds the pair budget, but its output still drains in bounded gathers.
+  const auto runBounded = [&](int64_t bytes, int32_t rows, int32_t batches) {
+    SCOPED_TRACE(fmt::format("bytes={}, rows={}", bytes, rows));
+    const auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .maxDrivers(1)
+            .config(
+                CudfConfig::kCudfJoinOutputBatchBytes, std::to_string(bytes))
+            .config(CudfConfig::kCudfJoinOutputBatchRows, std::to_string(rows))
+            .config(CudfConfig::kCudfJoinMaxPairsPerBatch, "4")
+            .assertResults(query);
+    const auto stats = PlanNodeStats::extract(task->taskStats(), joinId);
+    EXPECT_EQ(stats.outputVectors, batches);
+    ASSERT_EQ(stats.customStats.count("boundedJoinIndexPairs"), 1);
+    const auto& pairs = stats.customStat("boundedJoinIndexPairs");
+    EXPECT_EQ(pairs.count, 4);
+    EXPECT_EQ(pairs.sum, 15);
+    EXPECT_EQ(pairs.max, 5);
+  };
+
+  runBounded(1 << 20, 2, 9); // Row cap determines the gather size.
+  runBounded(200, 100, 15); // Byte cap allows one wide row per gather.
+}
+
+TEST_F(HashJoinTest, boundedInnerJoinFilteredZeroColumnOutput) {
+  using cudf_velox::CudfConfig;
+  const auto probe = makeRowVector(
+      {"k", "t_val"},
+      {makeFlatVector<int32_t>({1, 2, 2, 3}),
+       makeNullableFlatVector<double>({std::nullopt, 6.0, 10.0, -1.0})});
+  const auto build = makeRowVector(
+      {"u_k", "u_val"},
+      {makeFlatVector<int32_t>({2, 2, 3, 4}),
+       makeNullableFlatVector<double>({2.0, 5.0, std::nullopt, 1.0})});
+
+  const auto run = [&](const std::string& filter, int64_t count) {
+    SCOPED_TRACE(filter);
+    auto plan = countStarOverZeroColumnHashJoinPlan(
+        probe, build, core::JoinType::kInner, filter);
+    AssertQueryBuilder(plan)
+        .config(CudfConfig::kCudfJoinOutputBatchBytes, "1024")
+        .config(CudfConfig::kCudfJoinOutputBatchRows, "1")
+        .config(CudfConfig::kCudfJoinMaxPairsPerBatch, "2")
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({count})}));
+  };
+
+  run("", 5);
+  run("t_val + u_val > 10.0", 3);
+  // The cross-side CASE is not an AST expression. Some gather chunks
+  // produce no rows after filtering and must not end the probe early.
+  run("CASE WHEN t_val > 0.0 THEN t_val / u_val ELSE 0.0 END > 2.0", 2);
+  run("t_val + u_val > 100.0", 0);
+}
+
+TEST_F(HashJoinTest, boundedInnerJoinDrainsMultipleBuildAndProbeBatches) {
+  using cudf_velox::CudfConfig;
+  auto& config = CudfConfig::getInstance();
+  const auto savedMax = config.batchSizeMaxThreshold;
+  config.batchSizeMaxThreshold = 2;
+  SCOPE_EXIT {
+    config.batchSizeMaxThreshold = savedMax;
+  };
+
+  const auto batch = [&](const std::string& name,
+                         std::initializer_list<int32_t> keys) {
+    return makeNamedRowVector(name, makeFlatVector<int32_t>(keys));
+  };
+  const std::vector<RowVectorPtr> probe{
+      batch("k", {99, 99}), batch("k", {1, 2}), batch("k", {2, 1})};
+  const std::vector<RowVectorPtr> build{
+      batch("u_k", {17, 18}), batch("u_k", {1, 1}), batch("u_k", {1, 2})};
+  core::PlanNodeId joinId;
+  PlanBuilder builder;
+  auto plan = builder.values(probe)
+                  .hashJoin(
+                      {"k"},
+                      {"u_k"},
+                      builder.newPlan().values(build).planNode(),
+                      "",
+                      {"k", "u_k"})
+                  .capturePlanNodeId(joinId)
+                  .planNode();
+
+  const auto result = makeRowVector(
+      {"k", "u_k"},
+      {makeFlatVector<int32_t>({1, 1, 1, 1, 1, 1, 2, 2}),
+       makeFlatVector<int32_t>({1, 1, 1, 1, 1, 1, 2, 2})});
+  const auto task =
+      AssertQueryBuilder(plan)
+          .maxDrivers(1)
+          .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, "2")
+          .config(CudfConfig::kCudfJoinOutputBatchBytes, "1024")
+          .config(CudfConfig::kCudfJoinOutputBatchRows, "1")
+          .config(CudfConfig::kCudfJoinMaxPairsPerBatch, "1")
+          .assertResults(result);
+  const auto stats = PlanNodeStats::extract(task->taskStats(), joinId);
+  EXPECT_EQ(stats.outputVectors, 8);
+  EXPECT_EQ(stats.customStat("boundedJoinIndexPairs").sum, 8);
+}
+
 TEST_F(HashJoinTest, countStarOverRightSemiFilterJoinWithZeroColumnOutput) {
   auto probe = makeNamedRowVector("k", makeFlatVector<int32_t>({1, 2, 3}));
   auto build = makeNamedRowVector("u_k", makeFlatVector<int32_t>({2, 2, 3, 4}));

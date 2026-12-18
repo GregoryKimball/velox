@@ -23,6 +23,10 @@
 #include <string>
 #include <unordered_map>
 
+namespace facebook::velox::core {
+class QueryConfig;
+}
+
 namespace facebook::velox::cudf_velox {
 
 struct CudfConfig {
@@ -31,6 +35,10 @@ struct CudfConfig {
   static constexpr const char* kCudfDebugEnabled{"cudf.debug_enabled"};
   static constexpr const char* kCudfMemoryResource{"cudf.memory_resource"};
   static constexpr const char* kCudfMemoryPercent{"cudf.memory_percent"};
+  static constexpr const char* kCudfManagedOverflowMaxBytes{
+      "cudf.managed_overflow_max_bytes"};
+  static constexpr const char* kCudfDecodedCachePressureHighBytes{
+      "cudf.decoded-cache-pressure-high-bytes"};
   static constexpr const char* kCudfFunctionNamePrefix{
       "cudf.function_name_prefix"};
   static constexpr const char* kCudfAstExpressionEnabled{
@@ -50,12 +58,31 @@ struct CudfConfig {
       "cudf.batch_size_min_bytes"};
   static constexpr const char* kCudfBatchSizeMaxThreshold{
       "cudf.batch_size_max_threshold"};
+  static constexpr const char* kCudfDynamicFilterEnabled{
+      "cudf.dynamic_filter_enabled"};
+  static constexpr const char* kCudfDynamicFilterMaxDistinctKeys{
+      "cudf.dynamic_filter_max_distinct_keys"};
+  static constexpr const char* kCudfJoinOutputBatchBytes{
+      "cudf.join_output_batch_bytes"};
+  static constexpr const char* kCudfJoinOutputBatchRows{
+      "cudf.join_output_batch_rows"};
+  static constexpr const char* kCudfJoinMaxPairsPerBatch{
+      "cudf.join_max_pairs_per_batch"};
   static constexpr const char* kCudfConcatOptimizationEnabled{
       "cudf.concat_optimization_enabled"};
   static constexpr const char* kCudfStreamingGroupbyEnabled{
       "cudf.streaming_groupby_enabled"};
   static constexpr const char* kCudfStreamingGroupbyCapacityMultiplier{
       "cudf.streaming_groupby_capacity_multiplier"};
+  static constexpr const char* kCudfFinalGroupbyPartitions{
+      "cudf.final_groupby_partitions"};
+  static constexpr const char* kCudfFinalGroupbySpillBytes{
+      "cudf.final_groupby_spill_bytes"};
+  static constexpr const char* kCudfFinalGroupbySpillHostLimitBytes{
+      "cudf.final_groupby_spill_host_limit_bytes"};
+  static constexpr const char* kCudfPartialGroupbyPreflushBytes{
+      "cudf.partial_groupby_preflush_bytes"};
+  static constexpr int32_t kMaxFinalGroupbyPartitions{64};
   static constexpr const char* kCudfTimestampUnit{"cudf.timestamp_unit"};
   static constexpr const char* kUcxExchange{"cudf.exchange"};
   static constexpr const char* kUcxxErrorHandling{"ucxx.error_handling"};
@@ -65,12 +92,44 @@ struct CudfConfig {
   static constexpr const char* kUcxExchangeLogLevel{"cudf.exchange_log_level"};
   static constexpr const char* kUcxPartitionedOutputBatchRows{
       "cudf.partitioned_output_batch_rows"};
+  static constexpr const char* kUcxPressureChunkBytes{
+      "cudf.ucx_pressure_chunk_bytes"};
+  static constexpr const char* kUcxRetryUnpublishedOutput{
+      "cudf.ucx_retry_unpublished_output"};
+  static constexpr const char* kUcxReceiveQueueBytes{
+      "cudf.ucx_receive_queue_bytes"};
+  static constexpr const char* kUcxDecodeAhead{"cudf.ucx_decode_ahead"};
+  static constexpr const char* kCudfKvikioCacheCopyThreads{
+      "cudf.kvikio_cache_copy_threads"};
+  /// Query configuration key for selecting UCX exchange compression.
+  static constexpr const char* kUcxExchangeCompression{
+      "cudf.exchange_compression"};
   /// Query session configs for the cuDF Operators.
   static constexpr const char* kCudfTopNBatchSize{"cudf.topk_batch_size"};
+  static constexpr const char* kCudfTopNResortCandidates{
+      "cudf.topk_resort_candidates"};
+  static constexpr const char* kCudfTopNTraceNodeId{"cudf.topn_trace_node_id"};
+  static constexpr const char* kCudfWindowRankOutputBatchRows{
+      "cudf.window_rank_output_batch_rows"};
+  static constexpr const char* kCudfWindowRankKeysOnlyEnabled{
+      "cudf.window_rank_keys_only_enabled"};
+  static constexpr const char* kCudfWindowRankFilterEnabled{
+      "cudf.window_rank_filter_enabled"};
+  static constexpr const char* kCudfWindowCpuFallback{
+      "cudf.window_cpu_fallback"};
 
   /// Singleton CudfConfig instance.
   /// Clients must set the configs below before invoking registerCudf().
   static CudfConfig& getInstance();
+
+  /// Resolve the UCX pressure target, with a query override if present.
+  static int64_t ucxPressureChunkBytesForQuery(const core::QueryConfig& config);
+
+  /// Resolve the soft UCX receive queue limit, with a query override if set.
+  int64_t ucxReceiveQueueBytesForQuery(const core::QueryConfig& config) const;
+
+  /// Resolve receiver lookahead independently of sender pressure chunking.
+  bool ucxDecodeAheadForQuery(const core::QueryConfig& config) const;
 
   /// Initialize from a map with the above keys.
   void initialize(std::unordered_map<std::string, std::string>&&);
@@ -80,6 +139,18 @@ struct CudfConfig {
   /// properties of every catalog it reads; see 'cudf.enabled' in
   /// docs/configs.rst for why, and for what setting only one of them does.
   bool enabled{true};
+
+  /// Process default for dynamic filter generation in cuDF hash joins.
+  bool dynamicFilterEnabled{true};
+
+  /// Default maximum number of distinct non-null keys in an exact filter.
+  int32_t dynamicFilterMaxDistinctKeys{10'000};
+
+  /// Enable bounded inner hash join output with this per-gather payload
+  /// budget. Zero leaves the eager path in place.
+  int64_t joinOutputBatchBytes{0};
+  int32_t joinOutputBatchRows{1'000'000};
+  int32_t joinMaxPairsPerBatch{16'777'216};
 
   /// Enable debug printing.
   bool debugEnabled{false};
@@ -124,13 +195,44 @@ struct CudfConfig {
   /// disable accumulation.
   int64_t partitionedOutputBatchRows{10'000};
 
+  /// Opt-in UCX pressure mode. A positive estimated input byte target
+  /// disables sender concatenation and receiver decode lookahead. Senders
+  /// slice large inputs before partitioning and can shrink an unpublished
+  /// slice on device OOM. Zero leaves the existing exchange behavior intact.
+  int64_t ucxPressureChunkBytes{0};
+
+  /// Retry a failed, unpublished sender flush as smaller slices.
+  bool ucxRetryUnpublishedOutput{false};
+
+  /// Soft byte threshold per UCX receive queue for packed GPU buffers.
+  /// Zero uses count-only backpressure. In-flight receives are not counted.
+  int64_t ucxReceiveQueueBytes{0};
+
+  /// Explicit receiver override. Unset follows the sender pressure mode.
+  std::optional<bool> ucxDecodeAhead;
+
+  /// Threads that copy KvikIO data from the async data cache to the GPU. One
+  /// pool for the whole process, created by the first cached GPU read.
+  int32_t kvikioCacheCopyThreads{16};
+
+  /// Compression mode for UCX exchange unless a query overrides it with
+  /// kUcxExchangeCompression. Every worker of a query must use the same mode.
+  std::string exchangeCompression{"none"};
+
   /// Memory resource for cuDF.
-  /// Possible values are (cuda, pool, async, arena, managed, managed_pool).
+  /// Includes opt-in "tiered" device allocation with bounded managed fallback.
   std::string memoryResource{"async"};
 
   /// The initial percent of GPU memory to allocate for pool or arena memory
-  /// resources.
+  /// resources; for tiered, the device tier cap as a percent of total memory.
   int32_t memoryPercent{50};
+
+  /// Maximum outstanding managed allocation bytes per worker in tiered mode.
+  uint64_t managedOverflowMaxBytes{0};
+
+  /// Soft combined live-byte high water for the async decoded-cache profile.
+  /// Zero leaves the normal query resource unwrapped.
+  uint64_t decodedCachePressureHighBytes{0};
 
   /// Memory resource for output vectors. When set to a value different from
   /// memoryResource, a separate MR is created for output allocations.
@@ -178,6 +280,22 @@ struct CudfConfig {
   /// from the first batch and to grow capacity when it is exhausted.
   double streamingGroupbyCapacityMultiplier{2.0};
 
+  /// Fixed hash partitions for eligible final groupbys. 1 keeps the normal
+  /// path (including streaming_groupby if configured). Query-overridable.
+  int32_t finalGroupbyPartitions{1};
+
+  /// Retained device bytes across an operator's final partitions that trigger
+  /// host spill. 0 disables spill. Only applies to partitioned final groupby.
+  int64_t finalGroupbySpillBytes{0};
+
+  /// Per-operator cap on packed host spill data and metadata.
+  int64_t finalGroupbySpillHostLimitBytes{1LL << 30};
+
+  /// Flush retained partial state before processing a batch when their
+  /// estimated combined bytes cross this threshold. 0 disables the preflush.
+  /// Query-overridable; independent of the existing post-merge flush limit.
+  int64_t partialGroupbyPreflushBytes{0};
+
   /// Minimum rows to accumulate before GPU-side concatenation (default 100k).
   /// Applies when batchSizeMinBytes is unset, and always to zero-column
   /// vectors, which have no GPU buffers to measure.
@@ -201,6 +319,26 @@ struct CudfConfig {
   std::optional<int32_t> batchSizeMaxThreshold;
   // Query config key for the TopN batch size in the cuDF TopN operator.
   int32_t topNBatchSize{5};
+
+  /// Sort each bounded TopN candidate set instead of merging sorted batches.
+  bool topNResortCandidates{false};
+
+  /// Empty unless tracing the candidates of one TopN plan node.
+  std::string topNTraceNodeId;
+
+  /// Maximum output rows per gather for an unsorted, single RANK() with one
+  /// partition key and one sort key. Zero uses the regular window path.
+  int32_t windowRankOutputBatchRows{0};
+
+  /// For eligible bounded RANK windows with multiple input batches, sort
+  /// only the keys and gather payload directly from the original batches.
+  bool windowRankKeysOnlyEnabled{false};
+
+  /// Push a verified immediate RANK upper-bound filter into bounded RANK.
+  bool windowRankFilterEnabled{false};
+
+  /// Keep Velox Window on CPU, without disabling adjacent GPU operators.
+  bool windowCpuFallback{false};
 
   /// Timestamp unit for cuDF timestamp types.
   /// Can be configured via kCudfTimestampUnit with string values:

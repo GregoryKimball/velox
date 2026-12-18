@@ -1720,6 +1720,39 @@ Note: These configurations are experimental and subject to change.
          an unsupported type or filter, still runs.
        * Query config true, catalog false: the query runs on the GPU but reads
          that catalog's tables on the CPU.
+   * - cudf.dynamic_filter_enabled
+     - bool
+     - true
+     - Allow cuDF hash joins to generate and push dynamic filters when
+       ``hash_probe_dynamic_filter_pushdown_enabled`` is also true. Each query
+       can override the process default.
+   * - cudf.dynamic_filter_max_distinct_keys
+     - integer
+     - 10000
+     - Maximum number of distinct non-null build keys in an exact filter.
+       Larger sets fall back to pruning-only min/max bounds. Set to zero to
+       use bounds only. Each query can override the process default.
+   * - cudf.join_output_batch_bytes
+     - integer
+     - 0
+     - Enable bounded gathers in cuDF inner hash joins. The budget applies
+       to one gather's logical payload (fixed-width data and worst-case
+       string widths), not GPU scratch space, resident inputs, or retained
+       output. A single row may exceed the budget. Only fixed-width and string
+       gathers use this path; zero keeps the eager path. Each query can
+       override the process default.
+   * - cudf.join_output_batch_rows
+     - integer
+     - 1000000
+     - Maximum rows per gather when ``cudf.join_output_batch_bytes`` is
+       enabled. Must be positive. Each query can override the process default.
+   * - cudf.join_max_pairs_per_batch
+     - integer
+     - 16777216
+     - Maximum index pairs per build-table probe range when
+       ``cudf.join_output_batch_bytes`` is enabled. Must be positive. A single
+       probe row can exceed this pair budget; its output gathers are still
+       chunked. Each query can override the process default.
    * - cudf.memory_resource
      - string
      - async
@@ -1755,6 +1788,53 @@ Note: These configurations are experimental and subject to change.
      - bool
      - true
      - If true, log a reason for falling back to Velox CPU execution, when an operation is not supported in cuDF execution.
+   * - cudf.kvikio_cache_copy_threads
+     - integer
+     - 16
+     - Number of threads that copy KvikIO data from the AsyncDataCache to the GPU. The value must be positive. One thread pool serves the whole process. The value is read once, when the first cached GPU read creates the pool.
+   * - cudf.window_rank_output_batch_rows
+     - integer
+     - 0
+     - Positive values cap each GPU output gather by row count for an unsorted
+       window with one ``RANK()``, one partition key and one sort key. Zero
+       disables this path. Each query can override the process default.
+       The path avoids a full sorted payload copy, but still buffers the input
+       and sorts and ranks all keys before emitting output.
+       ``cudfWindowBoundedRankGatherRows`` reports the rows gathered per batch.
+   * - cudf.window_rank_keys_only_enabled
+     - bool
+     - false
+     - Requires a positive ``cudf.window_rank_output_batch_rows``. For eligible
+       windows with multiple input batches, concatenate and sort only the two
+       rank keys, then gather each output batch from the original GPU batches
+       in stable sorted order. Each query can override the process default.
+       ``cudfWindowKeysOnlyRankRows`` reports rows prepared by this path.
+       It bounds extra payload copies by output batch rows, not bytes. It
+       still needs the original input and global key/sort/rank state in device
+       memory, including when one partition contains all rows.
+   * - cudf.window_rank_filter_enabled
+     - bool
+     - false
+     - Requires a positive ``cudf.window_rank_output_batch_rows`` and an
+       eligible bounded RANK window immediately consumed by a GPU filter
+       comparing its rank output to a non-null integer constant (``<=`` or
+       ``<``, including reversed comparisons). The filter stays in the plan.
+       The window keeps ties while pruning per input batch and again after
+       computing global ranks, before gathering the final payload. It uses
+       keys-only ranking for multiple batches. Compound predicates and
+       intervening operators are not recognized; ties can still leave all
+       rows in the candidate set. Each query can override the process default.
+       Counters: ``cudfWindowRankFilterInputRows``,
+       ``cudfWindowRankFilterLocalPrunedRows``, and
+       ``cudfWindowRankFilterGlobalPrunedRows``.
+   * - cudf.ucx_pressure_chunk_bytes
+     - integer
+     - 0
+     - Opt-in UCX GPU memory pressure mode. A positive value is the estimated input bytes per slice, not a hard device-memory or wire-size limit. The sender partitions one input at a time without concatenating batches and halves an unpublished slice on device OOM, down to one row. Unless overridden, the receiver decodes only the current page. A query can override the worker default. This setting does not change the exchange compression format or apply to non-UCX operators.
+   * - cudf.ucx_decode_ahead
+     - boolean
+     - unset
+     - Overrides receiver lookahead independently of sender chunking. When unset, the receiver decodes ahead only when the effective pressure chunk target is zero. Does not change the compression format.
    * - cudf.function_engine
      - string
      - presto
@@ -1763,6 +1843,22 @@ Note: These configurations are experimental and subject to change.
      - string
      - ns
      - Timestamp precision unit for cuDF timestamp types. Valid values are: "s" (seconds), "ms" (milliseconds), "us" (microseconds), "ns" (nanoseconds). This controls the precision of timestamp data when converting between Velox and cuDF formats.
+   * - cudf.final_groupby_partitions
+     - integer
+     - 1
+     - Fixed hash partition count (1–64) for regular incremental ``CudfGroupbyFINAL`` with primitive keys. With more than one partition, this path takes precedence over ``cudf.streaming_groupby_enabled`` for eligible operators. Each batch is hash-routed once, partitions are merged serially, and final output is emitted one partition at a time. Groups remain on device unless final groupby spill is configured. This reduces per-merge working space, but routing needs a copy of the input and skewed partitions may still grow large. Query config can override the worker default. Reports ``finalGroupbyPartitions`` when used.
+   * - cudf.final_groupby_spill_bytes
+     - integer
+     - 0
+     - Retained-state threshold in bytes per partitioned ``CudfGroupbyFINAL`` operator (requires ``cudf.final_groupby_partitions > 1`` on an eligible node). At or above the threshold after a merge, the largest resident partitions spill runs of intermediate states to pageable host memory. At output, each spilled run is restored once, and duplicate keys are merged within a partition before finalization. Zero disables spill. This is not a device-memory limit: routing and a single input merge still need working space; output replay must fit one partition's runs, concatenation and groupby working space. No recursive repartitioning is performed. Reports ``finalGroupbySpilledRuns`` and ``finalGroupbySpilledBytes``. Query config can override the worker default.
+   * - cudf.final_groupby_spill_host_limit_bytes
+     - integer
+     - 1073741824
+     - Positive cap on packed host payload and metadata retained by each spilling operator instance (not per worker). Host allocations are also charged to the operator's Velox memory pool. Exceeding the cap fails the query explicitly. Query config can override the worker default.
+   * - cudf.partial_groupby_preflush_bytes
+     - integer
+     - 0
+     - For incremental partial and intermediate ``CudfGroupby``, emit retained state before aggregating the next batch when its estimated device bytes plus the input's estimated bytes reach this threshold. Zero disables it. This is not a hard memory limit and does not change the existing post-aggregation flush threshold. More frequent flushing can increase downstream traffic. Query config can override the worker default. Reports ``partialGroupbyPreflushes`` when used.
 
 Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
@@ -1789,7 +1885,7 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - cudf.hive.use_buffered_input
      - bool
      - true
-     - Whether to use BufferedInput for CudfHiveDataSource (can use AsyncDataCache when HiveConfig file handle cache is enabled).
+     - Whether to use BufferedInput for CudfHiveDataSource (can use AsyncDataCache when HiveConfig file handle cache is enabled). If false, the file is read through KvikIO, which can also use AsyncDataCache when the split is cacheable.
    * - cudf.hive.preload-column-chunks
      - cudf.hive.preload_column_chunks
      - bool

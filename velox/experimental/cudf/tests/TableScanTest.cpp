@@ -15,17 +15,21 @@
  */
 
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/connectors/hive/CachingDataSource.h"
+#include "velox/experimental/cudf/connectors/hive/CudfDecodedPassCache.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConfig.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnector.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveConnectorSplit.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveDataSource.h"
 #include "velox/experimental/cudf/connectors/hive/CudfHiveTableHandle.h"
+#include "velox/experimental/cudf/connectors/hive/CudfIntegerMembership.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/expression/PrestoFunctions.h"
 #include "velox/experimental/cudf/expression/SubfieldFiltersToAst.h"
 #include "velox/experimental/cudf/tests/utils/CudfHiveConnectorTestBase.h"
+#include "velox/experimental/cudf/vector/CudfVector.h"
 
 #include "velox/common/base/Fs.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -35,7 +39,6 @@
 #include "velox/common/io/IoStatisticsRuntimeStats.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
-#include "velox/common/testutil/TestValue.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/HiveConnectorSplit.h"
@@ -57,8 +60,13 @@
 #include "velox/type/Type.h"
 #include "velox/type/tests/SubfieldFiltersBuilder.h"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -67,7 +75,11 @@
 #include <folly/synchronization/Baton.h>
 #include <folly/synchronization/Latch.h>
 
+#include <array>
+#include <atomic>
 #include <functional>
+#include <limits>
+#include <unordered_set>
 
 using namespace facebook::velox;
 using namespace facebook::velox::common::testutil;
@@ -394,6 +406,54 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
         .assertResults("SELECT * FROM tmp");
   }
 
+  // Reads two row groups and optionally projects the same key twice. The
+  // callback controls which filters arrive before or after opening the split.
+  template <typename AddFilters>
+  void checkDynamicFilterScan(
+      bool aliases,
+      AddFilters addFilters,
+      const std::vector<int64_t>& keys) {
+    auto file = TempFilePath::create();
+    writeToFile(
+        file->getPath(),
+        {makeNamedRowVector("c", makeFlatVector<int64_t>({3, 4})),
+         makeNamedRowVector("c", makeFlatVector<int64_t>({50, 70, 90}))});
+    const config::ConfigBase properties{{}};
+    auto context = makeConnectorQueryCtx(&properties);
+    auto connector = ::facebook::velox::connector::ConnectorRegistry::tryGet(
+        kCudfHiveConnectorId);
+    auto column = HiveConnectorTestBase::regularColumn("c", BIGINT());
+    const auto output =
+        aliases ? ROW({"a", "b"}, BIGINT()) : ROW({"a"}, BIGINT());
+    auto source = connector->createDataSource(
+        output,
+        makeTableHandle("t", ROW({"c"}, BIGINT())),
+        {{"a", column}, {"b", column}},
+        context.get());
+    addFilters(*source, makeCudfHiveConnectorSplit(file->getPath()));
+    ContinueFuture future;
+    std::vector<RowVectorPtr> actual;
+    while (auto next = source->next(100, future)) {
+      if (!*next) {
+        break;
+      }
+      auto gpu = std::dynamic_pointer_cast<CudfVector>(*next);
+      ASSERT_NE(gpu, nullptr);
+      actual.push_back(
+          with_arrow::toVeloxColumn(
+              gpu->getTableView(),
+              pool_.get(),
+              output,
+              gpu->stream(),
+              cudf::get_current_device_resource_ref()));
+      gpu->stream().sync();
+    }
+    auto expected = makeRowVector(
+        output->names(),
+        std::vector<VectorPtr>(output->size(), makeFlatVector<int64_t>(keys)));
+    ::facebook::velox::exec::test::assertEqualResults({expected}, actual);
+  }
+
   RowTypePtr rowType_{
       ROW({"c0", "c1", "c2", "c3", "c4", "c5", "c6"},
           {INTEGER(),
@@ -407,6 +467,223 @@ class TableScanTest : public virtual CudfHiveConnectorTestBase {
 
 class TableScanTestParameterized : public TableScanTest,
                                    public testing::WithParamInterface<bool> {};
+
+TEST_F(TableScanTest, decodedDeviceCacheV2ExactPassKey) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  const auto dir = TempDirectoryPath::create();
+  const auto path = dir->getPath() + "/dimension.parquet";
+  const auto input = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<std::string>({"a", "bb", "ccc"})});
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto table =
+      with_arrow::toCudfTable(input, pool_.get(), stream, get_output_mr());
+  auto metadata = cudf::io::table_input_metadata(table->view());
+  metadata.column_metadata[0].set_name("k");
+  metadata.column_metadata[1].set_name("v");
+  cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(
+          cudf::io::sink_info(path), table->view())
+          .metadata(metadata)
+          .write_v2_headers(true)
+          .build(),
+      stream);
+
+  const auto makeSplit = [&](bool cacheable) {
+    return hive::HiveConnectorSplitBuilder(path)
+        .connectorId(kCudfHiveConnectorId)
+        .fileFormat(dwio::common::FileFormat::PARQUET)
+        .cacheable(cacheable)
+        .build();
+  };
+  const auto run = [&](const RowVectorPtr& expected,
+                       std::optional<int64_t> lower,
+                       std::string passLimit = "134217728",
+                       std::string chunkLimit = "1073741824",
+                       bool cacheable = true) {
+    common::SubfieldFilters filters;
+    if (lower) {
+      filters.emplace(
+          common::Subfield("k"),
+          std::make_shared<common::BigintRange>(*lower, 3, false));
+    }
+    const auto plan =
+        PlanBuilder(pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .outputType(expected->rowType())
+            .tableHandle(makeTableHandle(
+                "dimension", input->rowType(), std::move(filters)))
+            .assignments(
+                HiveConnectorTestBase::allRegularColumns(expected->rowType()))
+            .endTableScan()
+            .planNode();
+    auto task = AssertQueryBuilder(plan)
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kUseBufferedInputSession,
+                        "false")
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kMaxPassReadLimitSession,
+                        passLimit)
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kMaxChunkReadLimitSession,
+                        chunkLimit)
+                    .split(makeSplit(cacheable))
+                    .assertResults(expected);
+    return toPlanStats(task->taskStats()).at(plan->id());
+  };
+  const auto count = [](const PlanNodeStats& stats, const char* name) {
+    const auto it = stats.customStats.find(name);
+    return it == stats.customStats.end() ? 0 : it->second.sum;
+  };
+  const char* hits = "cudfDecodedCacheHitPasses";
+  const char* misses = "cudfDecodedCacheMissPasses";
+  EXPECT_EQ(count(run(input, std::nullopt), misses), 0);
+
+  resetCudfHiveConnector(std::make_shared<const config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {CudfHiveConfig::kDecodedCacheMaxBytes, "1048576"},
+          {CudfHiveConfig::kDecodedCacheImmutablePrefixes,
+           dir->getPath() + "/"}}));
+  const auto cold = run(input, std::nullopt);
+  EXPECT_EQ(count(cold, hits), 0);
+  EXPECT_EQ(count(cold, misses), 1);
+  EXPECT_EQ(count(cold, "cudfDecodedCacheInsertedPasses"), 1);
+  const auto warm = run(input, std::nullopt);
+  EXPECT_EQ(count(warm, hits), 1);
+  EXPECT_EQ(warm.outputRows, cold.outputRows);
+  EXPECT_EQ(warm.outputVectors, cold.outputVectors);
+
+  // A filter received after split preparation must be evaluated against the
+  // cached batch, not against the query that originally filled the cache.
+  {
+    const config::ConfigBase session{
+        {{CudfHiveConfig::kUseBufferedInputSession, "false"},
+         {CudfHiveConfig::kMaxPassReadLimitSession, "134217728"},
+         {CudfHiveConfig::kMaxChunkReadLimitSession, "1073741824"}}};
+    auto context = makeConnectorQueryCtx(&session);
+    const auto connector = ConnectorRegistry::tryGet(kCudfHiveConnectorId);
+    auto source = connector->createDataSource(
+        input->rowType(),
+        makeTableHandle("dimension", input->rowType()),
+        HiveConnectorTestBase::allRegularColumns(input->rowType()),
+        context.get());
+    source->addSplit(makeSplit(true));
+    source->addDynamicFilter(0, common::createBigintValues({1, 3}, false));
+    ContinueFuture future;
+    const auto next = source->next(1024, future);
+    ASSERT_TRUE(next.has_value());
+    const auto gpu = std::dynamic_pointer_cast<CudfVector>(*next);
+    ASSERT_NE(gpu, nullptr);
+    auto actual = with_arrow::toVeloxColumn(
+        gpu->getTableView(),
+        pool_.get(),
+        input->rowType(),
+        gpu->stream(),
+        get_temp_mr());
+    gpu->stream().sync();
+    const auto expected = makeRowVector(
+        {"k", "v"},
+        {makeFlatVector<int64_t>({1, 3}),
+         makeFlatVector<std::string>({"a", "ccc"})});
+    facebook::velox::test::assertEqualVectors(expected, actual);
+    EXPECT_EQ(source->getRuntimeStats().at(hits).sum, 1);
+    EXPECT_EQ(
+        source->getRuntimeStats().at("cudfDynamicFilterRowsRemoved").sum, 1);
+  }
+
+  // Same file and values, but a different projection order or read limits.
+  const auto reordered =
+      makeRowVector({"v", "k"}, {input->childAt(1), input->childAt(0)});
+  EXPECT_EQ(count(run(reordered, std::nullopt), misses), 1);
+  EXPECT_EQ(count(run(input, std::nullopt, "67108864"), misses), 1);
+  EXPECT_EQ(count(run(input, std::nullopt, "134217728", "524288"), misses), 1);
+  EXPECT_EQ(
+      count(run(input, std::nullopt, "0"), "cudfDecodedCacheRejectedScan"), 1);
+  EXPECT_EQ(
+      count(
+          run(input, std::nullopt, "134217728", "1073741824", false),
+          "cudfDecodedCacheRejectedPath"),
+      1);
+
+  // Both predicates select the same row group but return different rows.
+  const auto two = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int64_t>({2, 3}),
+       makeFlatVector<std::string>({"bb", "ccc"})});
+  const auto one = makeRowVector(
+      {"k", "v"},
+      {makeFlatVector<int64_t>({3}), makeFlatVector<std::string>({"ccc"})});
+  EXPECT_EQ(count(run(two, 2), misses), 1);
+  EXPECT_EQ(count(run(one, 3), misses), 1);
+  EXPECT_EQ(count(run(two, 2), hits), 1);
+}
+
+TEST_F(TableScanTest, decodedDeviceCacheCapIncludesPinnedHits) {
+  using cudf_velox::connector::hive::CudfDecodedPassCache;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto input = makeNamedRowVector(
+      "k", makeFlatVector<int64_t>(300, [](auto row) { return row; }));
+  auto table =
+      with_arrow::toCudfTable(input, pool_.get(), stream, get_output_mr());
+  int device = -1;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  auto cache = CudfDecodedPassCache::get(4096, device);
+  ASSERT_NE(cache, nullptr);
+  EXPECT_EQ(CudfDecodedPassCache::get(8192, device), nullptr);
+  size_t evictions = 0;
+  ASSERT_TRUE(cache->insert("first", *table, stream, evictions));
+  auto readerOne = cache->find("first");
+  auto readerTwo = cache->find("first");
+  ASSERT_TRUE(readerOne && readerTwo);
+  EXPECT_FALSE(cache->insert("second", *table, stream, evictions));
+  readerOne.reset();
+  EXPECT_FALSE(cache->insert("second", *table, stream, evictions));
+  EXPECT_EQ(evictions, 0);
+  readerTwo.reset();
+  EXPECT_TRUE(cache->insert("second", *table, stream, evictions));
+  EXPECT_EQ(evictions, 1);
+  EXPECT_FALSE(cache->contains("first"));
+  EXPECT_TRUE(cache->contains("second"));
+}
+
+TEST_F(TableScanTest, decodedDeviceCacheCompressedPackRoundTrip) {
+  using cudf_velox::connector::hive::CudfDecodedPassCache;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  auto input = makeNamedRowVector(
+      "k", makeFlatVector<int64_t>(1 << 17, [](auto row) { return row / 128; }));
+  auto table =
+      with_arrow::toCudfTable(input, pool_.get(), stream, get_output_mr());
+  int device = -1;
+  CUDF_CUDA_TRY(cudaGetDevice(&device));
+  auto cache = CudfDecodedPassCache::get(8 << 20, device, /*compress=*/true);
+  ASSERT_NE(cache, nullptr);
+  EXPECT_EQ(CudfDecodedPassCache::get(8 << 20, device), nullptr);
+  CudfDecodedPassCache::InsertStats stats;
+  size_t evictions = 0;
+  ASSERT_TRUE(cache->insert("first", *table, stream, evictions, &stats));
+  ASSERT_GT(stats.payloadBytes, 0);
+  EXPECT_LE(stats.payloadBytes, stats.uncompressedBytes);
+  auto hit = cache->find("first");
+  ASSERT_NE(hit, nullptr);
+  EXPECT_EQ(hit->gpu_data->capacity(), stats.payloadBytes);
+  auto restored = cudf::experimental::materialize(
+      {*hit->metadata,
+       {static_cast<const uint8_t*>(hit->gpu_data->data()),
+        hit->gpu_data->size()}},
+      stream,
+      withTempMr(get_output_mr()));
+  auto actual = with_arrow::toVeloxColumn(
+      restored->view(), pool_.get(), input->rowType(), stream, get_temp_mr());
+  stream.sync();
+  hit.reset();
+  EXPECT_TRUE(cache->eraseIfIdle("first"));
+  facebook::velox::test::assertEqualVectors(input, actual);
+}
 
 TEST_P(TableScanTestParameterized, ignoreMissingFiles) {
   using cudf_velox::connector::hive::CudfHiveConfig;
@@ -904,6 +1181,80 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param ? "BufferedInput" : "FileDataSource";
     });
 
+TEST_F(TableScanTest, mixedCaseDynamicIntegerFilter) {
+  // In the ambiguous case the reader selects the first matching physical
+  // column. The second column would give the opposite pruning decision.
+  for (auto shadow :
+       {std::optional<int64_t>{},
+        std::optional<int64_t>{3},
+        std::optional<int64_t>{100}}) {
+    SCOPED_TRACE(shadow.value_or(-1));
+    auto group = [&](std::vector<int64_t> keys) {
+      auto key = makeFlatVector<int64_t>(keys);
+      if (shadow) {
+        return makeRowVector(
+            {"Key_Col", "key_col"},
+            {key, makeFlatVector<int64_t>(keys.size(), [&](auto) {
+               return *shadow;
+             })});
+      }
+      return makeRowVector({"Key_Col"}, {key});
+    };
+    auto file = TempFilePath::create();
+    writeToFile(
+        file->getPath(),
+        std::vector<RowVectorPtr>{group({3, 100}), group({101, 102})});
+    auto build = makeRowVector({"b"}, {makeFlatVector<int64_t>({3})});
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    auto buildPlan = PlanBuilder(ids, pool_.get()).values({build}).planNode();
+    auto rowType = ROW({"key_col"}, {BIGINT()});
+    core::PlanNodeId scanId;
+    core::PlanNodeId joinId;
+    auto plan =
+        PlanBuilder(ids, pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .tableHandle(makeTableHandle("t", rowType))
+            .outputType(rowType)
+            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .hashJoin(
+                {"key_col"},
+                {"b"},
+                buildPlan,
+                "",
+                {"key_col"},
+                core::JoinType::kInner)
+            .capturePlanNodeId(joinId)
+            .planNode();
+    auto expected = makeRowVector({"key_col"}, {makeFlatVector<int64_t>({3})});
+    auto task =
+        AssertQueryBuilder(plan)
+            .config("hash_probe_dynamic_filter_pushdown_enabled", "true")
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                facebook::velox::connector::hive::HiveConfig::
+                    kFileColumnNamesReadAsLowerCaseSession,
+                "true")
+            .maxDrivers(1)
+            .splits(scanId, makeCudfHiveConnectorSplits({file}))
+            .assertResults(expected);
+    const auto stats = toPlanStats(task->taskStats());
+    EXPECT_EQ(stats.at(scanId).outputRows, 1);
+    EXPECT_EQ(
+        stats.at(scanId).customStats.at("cudfDynamicFilterRowsRemoved").sum,
+        shadow ? 3 : 1);
+    EXPECT_EQ(
+        stats.at(scanId).customStats.at("cudfSelectedRowGroups").sum,
+        shadow ? 2 : 1);
+    EXPECT_EQ(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 1);
+    EXPECT_EQ(
+        stats.at(joinId).customStats.at("replacedWithDynamicFilterRows").sum,
+        1);
+  }
+}
+
 TEST_F(TableScanTest, directBufferInputRawInputBytes) {
   constexpr int kSize = 10;
   auto vector = makeRowVector({
@@ -1003,6 +1354,39 @@ TEST_F(TableScanTest, rawInputBytesFromSplitFileSize) {
                       .assertResults("SELECT * FROM tmp");
       EXPECT_EQ(
           getTableScanStats(task).rawInputBytes, source.expectedRawInputBytes);
+    }
+  }
+}
+
+// The cuDF data source copies 'cacheable' from the Hive split. KvikIO reads go
+// through the async data cache only for a cacheable split.
+TEST_F(TableScanTest, kvikioReadsUseCacheOnlyForCacheableSplits) {
+  using cudf_velox::connector::hive::CudfHiveConfig;
+  auto vectors = makeVectors(2, 100);
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vectors);
+  createDuckDbTable(vectors);
+
+  for (const bool cacheable : {false, true}) {
+    SCOPED_TRACE(fmt::format("cacheable={}", cacheable));
+    auto split = hive::HiveConnectorSplitBuilder(filePath->getPath())
+                     .connectorId(kCudfHiveConnectorId)
+                     .fileFormat(dwio::common::FileFormat::PARQUET)
+                     .cacheable(cacheable)
+                     .build();
+    auto task = AssertQueryBuilder(tableScanNode(), duckDbQueryRunner_)
+                    .connectorSessionProperty(
+                        kCudfHiveConnectorId,
+                        CudfHiveConfig::kUseBufferedInputSession,
+                        "false")
+                    .split(split)
+                    .assertResults("SELECT * FROM tmp");
+    const auto missBytes = getTableScanRuntimeStat(
+        task, cudf_velox::connector::hive::kCudfKvikioCacheMissBytes);
+    if (cacheable) {
+      EXPECT_GT(missBytes, 0);
+    } else {
+      EXPECT_EQ(missBytes, 0);
     }
   }
 }
@@ -1679,6 +2063,50 @@ TEST_F(TableScanTest, partitionedSplitSerde) {
       dwio::common::FileFormat::PARQUET);
 }
 
+TEST_F(TableScanTest, dynamicFilterUsesPhysicalNamesWithoutDataColumns) {
+  auto probe = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({9})});
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), probe);
+
+  auto build = makeRowVector({"u_key"}, {makeFlatVector<int64_t>({1})});
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto buildSide =
+      PlanBuilder(planNodeIdGenerator, pool_.get()).values({build}).planNode();
+  core::PlanNodeId scanId;
+  core::PlanNodeId joinId;
+  auto outputType = ROW({"c1", "c0"}, {BIGINT(), BIGINT()});
+  auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .tableHandle(makeTableHandle())
+                  .outputType(outputType)
+                  .columnAliases({{"c1", "c0"}, {"c0", "c1"}})
+                  .endTableScan()
+                  .capturePlanNodeId(scanId)
+                  .hashJoin(
+                      {"c1"},
+                      {"u_key"},
+                      buildSide,
+                      "",
+                      {"c1", "c0"},
+                      core::JoinType::kInner)
+                  .capturePlanNodeId(joinId)
+                  .planNode();
+  auto expected = makeRowVector(
+      {"c1", "c0"},
+      {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({9})});
+  auto task = AssertQueryBuilder(plan)
+                  .config(CudfConfig::kCudfEnabled, "true")
+                  .maxDrivers(1)
+                  .splits(scanId, makeCudfHiveConnectorSplits({filePath}))
+                  .assertResults(expected);
+  const auto stats = toPlanStats(task->taskStats());
+  EXPECT_EQ(stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 1);
+  EXPECT_EQ(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 1);
+}
+
 TEST_F(TableScanTest, filterPushdown) {
   auto rowType =
       ROW({"c0", "c1", "c2", "c3"}, {TINYINT(), BIGINT(), DOUBLE(), BOOLEAN()});
@@ -2103,6 +2531,13 @@ TEST_F(TableScanTest, splitCarriesFileSize) {
                      .has_value())
         << notASize;
   }
+
+  auto notCacheable = CudfHiveConnectorSplitBuilder("/data/file.parquet")
+                          .cacheable(false)
+                          .build();
+  auto notCacheableCopy =
+      CudfHiveConnectorSplit::create(notCacheable->serialize());
+  EXPECT_FALSE(notCacheableCopy->cacheable);
 }
 
 // Verify that a `count(*)` scan with no projected columns returns the correct
@@ -3385,6 +3820,1539 @@ TEST_F(TableScanTest, queryConfigAloneDisablingCudf) {
   }
 }
 
+TEST_F(TableScanTest, dynamicFilterPrunesReaderRowGroups) {
+  auto rowType = ROW({"c0", "c1"}, BIGINT());
+  std::vector<RowVectorPtr> vectors;
+  for (int group = 0; group < 3; ++group) {
+    vectors.push_back(makeRowVector(
+        {"c0", "c1"},
+        {makeFlatVector<int64_t>(
+             1'000,
+             [group](auto row) { return group * 10'000 + row * 5; },
+             nullEvery(13)),
+         makeFlatVector<int64_t>(
+             1'000, [group](auto row) { return group * 10'000 + row; })}));
+  }
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), vectors);
+  createDuckDbTable("t", vectors);
+  common::SubfieldFilters staticFilters =
+      common::test::SubfieldFiltersBuilder()
+          .add(
+              "c0",
+              std::make_unique<common::BigintRange>(
+                  int64_t{12'505}, int64_t{12'505}, false))
+          .build();
+  auto staticMetrics = readParquetWithStatsFilter(
+      filePath->getPath(), rowType, staticFilters, true);
+  EXPECT_EQ(staticMetrics.inputRowGroups, 3);
+  ASSERT_TRUE(staticMetrics.rowGroupsAfterStats.has_value());
+  EXPECT_EQ(*staticMetrics.rowGroupsAfterStats, 1);
+
+  auto runTest = [&](const std::vector<int64_t>& values,
+                     common::FilterKind expectedKind,
+                     bool expectMatch = true,
+                     bool includeBuildKey = false,
+                     size_t copies = 1) {
+    SCOPED_TRACE(fmt::format("values: {}", fmt::join(values, ", ")));
+    ASSERT_EQ(common::createBigintValues(values, false)->kind(), expectedKind);
+    auto keys = values;
+    if (copies > 1) {
+      ASSERT_EQ(keys.size(), 1);
+      keys.resize(copies, values.front());
+    }
+    auto build = makeRowVector({"c0"}, {makeFlatVector<int64_t>(keys)});
+    createDuckDbTable("u", {build});
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto buildSide = PlanBuilder(planNodeIdGenerator, pool_.get())
+                         .values({build})
+                         .project({"c0 AS u_key"})
+                         .planNode();
+    core::PlanNodeId scanId;
+    auto scanType = ROW({"c1", "c0"}, BIGINT());
+    auto plan =
+        PlanBuilder(planNodeIdGenerator, pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .outputType(scanType)
+            .dataColumns(rowType)
+            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .hashJoin(
+                {"c0"},
+                {"u_key"},
+                buildSide,
+                "",
+                includeBuildKey ? std::vector<std::string>{"c0", "c1", "u_key"}
+                                : std::vector<std::string>{"c0", "c1"},
+                core::JoinType::kInner)
+            .planNode();
+    auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                    .maxDrivers(1)
+                    .splits(scanId, makeCudfHiveConnectorSplits({filePath}))
+                    .assertResults(
+                        fmt::format(
+                            "SELECT t.c0, t.c1{} FROM t JOIN u ON t.c0 = u.c0",
+                            includeBuildKey ? ", u.c0" : ""));
+    EXPECT_EQ(
+        toPlanStats(task->taskStats())
+            .at(scanId)
+            .customStats.at("cudfSelectedRowGroups")
+            .sum,
+        expectMatch ? 1 : 0);
+    EXPECT_EQ(
+        toPlanStats(task->taskStats())
+            .at(scanId)
+            .customStats.at("cudfDynamicFilterSkippedRowGroups")
+            .sum,
+        expectMatch ? 2 : 1);
+    EXPECT_EQ(
+        toPlanStats(task->taskStats()).at(scanId).outputRows,
+        expectMatch ? (includeBuildKey || copies > 1 ? 1'000 : values.size())
+                    : 0);
+  };
+  for (bool includeBuildKey : {false, true}) {
+    runTest({12'505}, common::FilterKind::kBigintRange, true, includeBuildKey);
+    runTest(
+        {10'005, 10'015},
+        common::FilterKind::kBigintValuesUsingBitmask,
+        true,
+        includeBuildKey);
+    runTest(
+        {10'005, 14'005},
+        common::FilterKind::kBigintValuesUsingHashTable,
+        true,
+        includeBuildKey);
+  }
+  // An oversized, duplicate build can prune groups, but must preserve
+  // all matching join pairs.
+  runTest({12'505}, common::FilterKind::kBigintRange, true, false, 10'001);
+  auto nullKeys = makeRowVector(
+      {"c0", "c1"},
+      {makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt}),
+       makeFlatVector<int64_t>({1, 2})});
+  filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), nullKeys);
+  createDuckDbTable("t", {nullKeys});
+  runTest({1}, common::FilterKind::kBigintRange, false);
+}
+
+TEST_F(TableScanTest, integerDynamicFilterFromHashJoin) {
+  constexpr vector_size_t kNumBuildRows{10'001};
+  auto probeType = ROW({{"c0", INTEGER()}, {"c1", BIGINT()}});
+  auto probe = makeRowVector(
+      {makeFlatVector<int32_t>(1'000, folly::identity),
+       makeFlatVector<int64_t>(1'000, [](auto row) {
+         // Both per-column filters accept this row, but the pair must
+         // still be checked by the join.
+         return static_cast<int64_t>(row == 150 ? 151 : row) * 10;
+       })});
+  auto buildKey = makeFlatVector<int32_t>(
+      kNumBuildRows, [](auto row) { return 100 + row; });
+  auto secondBuildKey = makeFlatVector<int64_t>(kNumBuildRows, [](auto row) {
+    return static_cast<int64_t>(100 + row) * 10;
+  });
+  for (vector_size_t row = 100; row < kNumBuildRows; ++row) {
+    buildKey->setNull(row, true);
+    secondBuildKey->setNull(row, true);
+  }
+  auto build = makeRowVector({buildKey, secondBuildKey});
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), probe);
+  constexpr size_t kSplits = 24;
+  std::vector<std::shared_ptr<TempFilePath>> files(kSplits, filePath);
+  createDuckDbTable("t", std::vector<RowVectorPtr>(kSplits, probe));
+  createDuckDbTable("u", {build});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto buildSide = PlanBuilder(planNodeIdGenerator, pool_.get())
+                       .values({build})
+                       .project({"c0 AS u_key0", "c1 AS u_key1"})
+                       .planNode();
+  core::PlanNodeId scanId;
+  core::PlanNodeId joinId;
+  auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(probeType)
+                  .dataColumns(probeType)
+                  .assignments(
+                      facebook::velox::exec::test::HiveConnectorTestBase::
+                          allRegularColumns(probeType))
+                  .endTableScan()
+                  .capturePlanNodeId(scanId)
+                  .project({"c1 AS key1", "c0 AS key0", "c0 AS other0"})
+                  .hashJoin(
+                      {"key0", "key1", "other0"},
+                      {"u_key0", "u_key1", "u_key0"},
+                      buildSide,
+                      "",
+                      {"key0", "key1"},
+                      core::JoinType::kInner)
+                  .capturePlanNodeId(joinId)
+                  .planNode();
+
+  auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+          .config(core::QueryConfig::kTableScanScaledProcessingEnabled, "false")
+          .maxDrivers(4)
+          .splits(scanId, makeCudfHiveConnectorSplits(files))
+          .assertResults(
+              "SELECT t.c0, t.c1 FROM t JOIN u "
+              "ON t.c0 = u.c0 AND t.c1 = u.c1");
+  const auto stats = toPlanStats(task->taskStats());
+  EXPECT_GT(
+      stats.at(scanId).customStats.at("cudfScanDriversWithOutput").sum, 1);
+  EXPECT_GT(stats.at(scanId).customStats.at("preloadedSplits").sum, 0);
+  EXPECT_GE(stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 3);
+  EXPECT_GE(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 3);
+  EXPECT_EQ(stats.at(scanId).outputRows, kSplits * probe->size());
+  EXPECT_EQ(
+      stats.at(scanId).dynamicFilterStats.producerNodeIds,
+      std::unordered_set<core::PlanNodeId>{joinId});
+  // Three key positions share two build columns across all four drivers.
+  EXPECT_EQ(
+      stats.at(joinId)
+          .operatorStatsFor("CudfHashJoinBuild")
+          .customStats.at("cudfDynamicFiltersConstructed")
+          .sum,
+      2);
+
+  for (const auto* disabled :
+       {"hash_probe_dynamic_filter_pushdown_enabled",
+        CudfConfig::kCudfDynamicFilterEnabled}) {
+    SCOPED_TRACE(disabled);
+    auto disabledTask =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .config(disabled, false)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+            .config(
+                core::QueryConfig::kTableScanScaledProcessingEnabled, "false")
+            .maxDrivers(4)
+            .splits(scanId, makeCudfHiveConnectorSplits(files))
+            .assertResults(
+                "SELECT t.c0, t.c1 FROM t JOIN u "
+                "ON t.c0 = u.c0 AND t.c1 = u.c1");
+    const auto disabledStats = toPlanStats(disabledTask->taskStats());
+    EXPECT_EQ(disabledStats.at(scanId).outputRows, kSplits * probe->size());
+    EXPECT_EQ(
+        disabledStats.at(joinId).customStats.count("dynamicFiltersProduced"),
+        0);
+    EXPECT_EQ(
+        disabledStats.at(joinId).customStats.count(
+            "cudfDynamicFiltersConstructed"),
+        0);
+  }
+}
+
+TEST_F(TableScanTest, integerDynamicFilterPreservesKeyWidth) {
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto probe = makeRowVector(
+        {"c0"}, {makeNullableFlatVector<T>({lo, 0, hi, std::nullopt})});
+    auto file = TempFilePath::create();
+    writeToFile(file->getPath(), probe);
+    // The small build has unique extreme keys. The large build repeats them.
+    for (int count : {3, 30'000}) {
+      std::vector<std::optional<T>> values;
+      int64_t matches = 0;
+      for (int i = 0; i < count; ++i) {
+        values.push_back(
+            i % 3 ? std::optional<T>{i % 2 ? lo : hi} : std::nullopt);
+        matches += values.back().has_value();
+      }
+      auto build = makeRowVector({"b"}, {makeNullableFlatVector<T>(values)});
+      auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+      auto buildPlan = PlanBuilder(ids, pool_.get()).values({build}).planNode();
+      core::PlanNodeId scanId;
+      auto plan =
+          PlanBuilder(ids, pool_.get())
+              .startTableScan()
+              .connectorId(kCudfHiveConnectorId)
+              .tableHandle(makeTableHandle("t", probe->rowType()))
+              .outputType(probe->rowType())
+              .assignments(
+                  HiveConnectorTestBase::allRegularColumns(probe->rowType()))
+              .endTableScan()
+              .capturePlanNodeId(scanId)
+              .hashJoin(
+                  {"c0"}, {"b"}, buildPlan, "", {"c0"}, core::JoinType::kInner)
+              .singleAggregation({}, {"count(1) AS n"})
+              .planNode();
+      auto expected =
+          makeRowVector({"n"}, {makeFlatVector<int64_t>({matches})});
+      auto task = AssertQueryBuilder(plan)
+                      .maxDrivers(1)
+                      .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                      .assertResults(expected);
+      const auto stats = toPlanStats(task->taskStats());
+      const auto& scanStats = stats.at(scanId);
+      EXPECT_EQ(scanStats.customStats.at("dynamicFiltersAccepted").sum, 1);
+      EXPECT_EQ(scanStats.outputRows, count == 3 ? 2 : probe->size());
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, dynamicFilterSafeJoinTypes) {
+  auto probe = makeRowVector(
+      {"p_key", "p_value"},
+      {makeNullableFlatVector<int64_t>({1, 2, 2, 3, std::nullopt}),
+       makeFlatVector<int64_t>({10, 20, 30, 40, 50})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), probe);
+  createDuckDbTable("t", {probe});
+  struct JoinCase {
+    core::JoinType type;
+    std::vector<std::string> output;
+    std::string sql;
+    bool produces;
+    bool nullAware{false};
+    std::string filter{};
+  };
+  const std::vector<JoinCase> cases{
+      {core::JoinType::kInner,
+       {"p_value", "p_key"},
+       "SELECT p_value, p_key FROM t JOIN u ON p_key=b_key",
+       true},
+      {core::JoinType::kLeftSemiFilter,
+       {"p_value", "p_key"},
+       "SELECT p_value, p_key FROM t WHERE EXISTS "
+       "(SELECT 1 FROM u WHERE p_key=b_key)",
+       true},
+      {core::JoinType::kLeftSemiFilter,
+       {"p_value", "p_key"},
+       "SELECT p_value, p_key FROM t WHERE EXISTS "
+       "(SELECT 1 FROM u WHERE p_key=b_key AND p_value<b_value)",
+       true,
+       false,
+       "p_value < b_value"},
+      {core::JoinType::kRightSemiFilter,
+       {"b_key", "b_value"},
+       "SELECT b_key, b_value FROM u WHERE EXISTS "
+       "(SELECT 1 FROM t WHERE p_key=b_key)",
+       true},
+      {core::JoinType::kRightSemiFilter,
+       {"b_key", "b_value"},
+       "SELECT b_key, b_value FROM u WHERE EXISTS "
+       "(SELECT 1 FROM t WHERE p_key=b_key AND p_value<b_value)",
+       true,
+       false,
+       "p_value < b_value"},
+      {core::JoinType::kRight,
+       {"p_key", "b_key", "b_value"},
+       "SELECT p_key, b_key, b_value FROM t RIGHT JOIN u ON p_key=b_key",
+       true},
+      {core::JoinType::kLeft,
+       {"p_key", "b_key"},
+       "SELECT p_key, b_key FROM t LEFT JOIN u ON p_key=b_key",
+       false},
+      {core::JoinType::kFull,
+       {"p_key", "b_key"},
+       "SELECT p_key, b_key FROM t FULL JOIN u ON p_key=b_key",
+       false},
+      {core::JoinType::kAnti,
+       {"p_key"},
+       "SELECT p_key FROM t WHERE NOT EXISTS "
+       "(SELECT 1 FROM u WHERE p_key=b_key)",
+       false},
+      {core::JoinType::kAnti,
+       {"p_key"},
+       "SELECT p_key FROM t WHERE p_key NOT IN (SELECT b_key FROM u)",
+       false,
+       true},
+      {core::JoinType::kLeftSemiProject,
+       {"p_key", "match"},
+       "SELECT p_key, EXISTS (SELECT 1 FROM u WHERE p_key=b_key) FROM t",
+       false},
+      {core::JoinType::kLeftSemiProject,
+       {"p_key", "match"},
+       "SELECT p_key, p_key IN (SELECT b_key FROM u) FROM t",
+       false,
+       true}};
+  for (bool duplicate : {false, true}) {
+    auto build = makeRowVector(
+        {"b_key", "b_value"},
+        {makeNullableFlatVector<int64_t>({2, duplicate ? 2 : 4, std::nullopt}),
+         makeFlatVector<int64_t>({25, 35, 0})});
+    createDuckDbTable("u", {build});
+    for (const auto& test : cases) {
+      SCOPED_TRACE(fmt::format("{}; duplicate={}", test.sql, duplicate));
+      auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+      auto buildPlan = PlanBuilder(ids, pool_.get()).values({build}).planNode();
+      core::PlanNodeId scanId;
+      core::PlanNodeId joinId;
+      auto plan =
+          PlanBuilder(ids, pool_.get())
+              .startTableScan()
+              .connectorId(kCudfHiveConnectorId)
+              .outputType(probe->rowType())
+              .dataColumns(probe->rowType())
+              .assignments(
+                  HiveConnectorTestBase::allRegularColumns(probe->rowType()))
+              .endTableScan()
+              .capturePlanNodeId(scanId)
+              .hashJoin(
+                  {"p_key"},
+                  {"b_key"},
+                  buildPlan,
+                  test.filter,
+                  test.output,
+                  test.type,
+                  test.nullAware)
+              .capturePlanNodeId(joinId)
+              .planNode();
+      auto task = AssertQueryBuilder(plan, duckDbQueryRunner_)
+                      .maxDrivers(1)
+                      .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                      .assertResults(test.sql);
+      const auto stats = toPlanStats(task->taskStats());
+      EXPECT_EQ(
+          stats.at(joinId).customStats.count("dynamicFiltersProduced") != 0,
+          test.produces);
+      const bool canReplace = test.filter.empty() &&
+          ((!duplicate && test.type == core::JoinType::kInner) ||
+           test.type == core::JoinType::kLeftSemiFilter);
+      EXPECT_EQ(
+          stats.at(joinId).customStats.count("replacedWithDynamicFilterRows") !=
+              0,
+          canReplace);
+    }
+  }
+}
+
+TEST_F(TableScanTest, dynamicFilterBuildResultSharedAcrossDrivers) {
+  auto& config = CudfConfig::getInstance();
+  const auto savedMax = config.batchSizeMaxThreshold;
+  config.batchSizeMaxThreshold = 2;
+  SCOPE_EXIT {
+    config.batchSizeMaxThreshold = savedMax;
+  };
+  auto probe = makeRowVector(
+      {"p_key"},
+      {makeFlatVector<int64_t>(1'000, [](auto row) { return row % 5; })});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), probe);
+  constexpr size_t kSplits = 24;
+  std::vector<std::shared_ptr<TempFilePath>> files(kSplits, file);
+  createDuckDbTable("t", std::vector<RowVectorPtr>(kSplits, probe));
+  for (bool duplicate : {false, true}) {
+    // Duplicate detection must include separate build batches and drivers.
+    std::vector<RowVectorPtr> build{
+        makeRowVector(
+            {"b_key"}, {makeNullableFlatVector<int64_t>({2, std::nullopt})}),
+        makeRowVector(
+            {"b_key"},
+            {makeNullableFlatVector<int64_t>(
+                {duplicate ? 2 : 3, std::nullopt})})};
+    createDuckDbTable("u", build);
+    for (auto joinType :
+         {core::JoinType::kInner, core::JoinType::kLeftSemiFilter}) {
+      auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+      auto buildPlan = PlanBuilder(ids, pool_.get())
+                           .values(build)
+                           .localPartition({})
+                           .planNode();
+      core::PlanNodeId scanId;
+      core::PlanNodeId joinId;
+      auto plan =
+          PlanBuilder(ids, pool_.get())
+              .startTableScan()
+              .connectorId(kCudfHiveConnectorId)
+              .outputType(probe->rowType())
+              .dataColumns(probe->rowType())
+              .assignments(
+                  HiveConnectorTestBase::allRegularColumns(probe->rowType()))
+              .endTableScan()
+              .capturePlanNodeId(scanId)
+              .hashJoin(
+                  {"p_key"}, {"b_key"}, buildPlan, "", {"p_key"}, joinType)
+              .capturePlanNodeId(joinId)
+              .planNode();
+      for (bool enabled : {false, true}) {
+        SCOPED_TRACE(
+            fmt::format(
+                "joinType={}, duplicate={}, enabled={}",
+                core::JoinTypeName::toName(joinType),
+                duplicate,
+                enabled));
+        auto task =
+            AssertQueryBuilder(plan, duckDbQueryRunner_)
+                .config("hash_probe_dynamic_filter_pushdown_enabled", enabled)
+                .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+                .config(
+                    core::QueryConfig::kTableScanScaledProcessingEnabled,
+                    "false")
+                .maxDrivers(4)
+                .splits(scanId, makeCudfHiveConnectorSplits(files))
+                .assertResults(
+                    joinType == core::JoinType::kInner
+                        ? "SELECT p_key FROM t JOIN u ON p_key=b_key"
+                        : "SELECT p_key FROM t WHERE EXISTS "
+                          "(SELECT 1 FROM u WHERE p_key=b_key)");
+        const auto stats = toPlanStats(task->taskStats());
+        EXPECT_GT(
+            stats.at(scanId).customStats.at("cudfScanDriversWithOutput").sum,
+            1);
+        const auto& joinStats = stats.at(joinId);
+        EXPECT_EQ(
+            joinStats.customStats.count("dynamicFiltersProduced") != 0,
+            enabled);
+        if (enabled &&
+            (!duplicate || joinType == core::JoinType::kLeftSemiFilter)) {
+          EXPECT_EQ(
+              joinStats.customStats.at("replacedWithDynamicFilterRows").sum,
+              joinStats.operatorStatsFor("CudfHashJoinProbe").outputRows);
+        } else {
+          EXPECT_EQ(
+              joinStats.customStats.count("replacedWithDynamicFilterRows"), 0);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(TableScanTest, dynamicFilterExactLimitCountsDistinctKeys) {
+  auto& config = CudfConfig::getInstance();
+  const auto savedMax = config.batchSizeMaxThreshold;
+  config.batchSizeMaxThreshold = 20'000;
+  SCOPE_EXIT {
+    config.batchSizeMaxThreshold = savedMax;
+  };
+  auto probe = makeRowVector(
+      {"p_key"},
+      {makeNullableFlatVector<int64_t>(
+          {-1, 0, 1, 9'999, 10'000, 10'001, std::nullopt})});
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), probe);
+  createDuckDbTable("t", {probe});
+  for (int64_t distinctKeys : {2, 10'000, 10'001}) {
+    auto first = makeFlatVector<int64_t>(
+        20'000, [distinctKeys](auto row) { return row % distinctKeys; });
+    auto second = makeFlatVector<int64_t>(10'003, [distinctKeys](auto row) {
+      return (20'000 + row) % distinctKeys;
+    });
+    second->setNull(second->size() - 1, true);
+    // Repeated keys span batches; the cap applies to their distinct union.
+    std::vector<RowVectorPtr> build{
+        makeRowVector({"b_key"}, {first}), makeRowVector({"b_key"}, {second})};
+    createDuckDbTable("u", build);
+    for (auto joinType :
+         {core::JoinType::kInner, core::JoinType::kLeftSemiFilter}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "joinType={}, distinctKeys={}",
+              core::JoinTypeName::toName(joinType),
+              distinctKeys));
+      auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+      auto buildPlan = PlanBuilder(ids, pool_.get()).values(build).planNode();
+      core::PlanNodeId scanId;
+      core::PlanNodeId joinId;
+      auto plan =
+          PlanBuilder(ids, pool_.get())
+              .startTableScan()
+              .connectorId(kCudfHiveConnectorId)
+              .outputType(probe->rowType())
+              .dataColumns(probe->rowType())
+              .assignments(
+                  HiveConnectorTestBase::allRegularColumns(probe->rowType()))
+              .endTableScan()
+              .capturePlanNodeId(scanId)
+              .hashJoin(
+                  {"p_key"}, {"b_key"}, buildPlan, "", {"p_key"}, joinType)
+              .capturePlanNodeId(joinId)
+              .planNode();
+      for (std::optional<int32_t> limit :
+           {std::optional<int32_t>{},
+            std::optional<int32_t>{0},
+            std::optional<int32_t>{10'001}}) {
+        SCOPED_TRACE(limit.value_or(10'000));
+        AssertQueryBuilder query(plan, duckDbQueryRunner_);
+        if (limit) {
+          query.config(CudfConfig::kCudfDynamicFilterMaxDistinctKeys, *limit);
+        }
+        auto task = query.maxDrivers(1)
+                        .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                        .assertResults(
+                            joinType == core::JoinType::kInner
+                                ? "SELECT p_key FROM t JOIN u ON p_key=b_key"
+                                : "SELECT p_key FROM t WHERE EXISTS "
+                                  "(SELECT 1 FROM u WHERE p_key=b_key)");
+        const auto stats = toPlanStats(task->taskStats());
+        EXPECT_GT(
+            stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 0);
+        EXPECT_EQ(
+            stats.at(joinId).customStats.count(
+                "replacedWithDynamicFilterRows") != 0,
+            joinType == core::JoinType::kLeftSemiFilter &&
+                distinctKeys <= limit.value_or(10'000));
+      }
+    }
+  }
+}
+
+TEST_F(TableScanTest, integerMembershipMask) {
+  using facebook::velox::cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using facebook::velox::cudf_velox::connector::hive::applyIntegerRangeToMask;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  auto copyColumn = [&]<typename T>(const std::vector<T>& values) {
+    auto column = cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_to_id<T>()},
+        values.size(),
+        cudf::mask_state::UNALLOCATED,
+        stream,
+        mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        column->mutable_view().template data<T>(),
+        values.data(),
+        values.size() * sizeof(T),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+    stream.sync();
+    return column;
+  };
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto input = copyColumn(
+        std::vector<T>{
+            lo, static_cast<T>(lo + 1), static_cast<T>(lo + 2), -1, 0, hi, 0});
+    auto nulls =
+        cudf::create_null_mask(7, cudf::mask_state::ALL_VALID, stream, mr);
+    const cudf::bitmask_type validity = ~(cudf::bitmask_type{1} << 6);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        nulls.data(),
+        &validity,
+        sizeof(validity),
+        cudaMemcpyHostToDevice,
+        stream.get()));
+    stream.sync();
+    input->set_null_mask(std::move(nulls), 1);
+    auto bitmap = copyColumn(std::vector<uint32_t>{5});
+    auto readMask = [&](const cudf::column& mask) {
+      std::array<bool, 7> actual;
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask.view().data<bool>(),
+          sizeof(actual),
+          cudaMemcpyDeviceToHost,
+          stream.get()));
+      stream.sync();
+      return actual;
+    };
+
+    // The first probe is below the bitmap minimum. Only lo + 1 and NULL pass.
+    std::unique_ptr<cudf::column> bitmapMask;
+    applyIntegerBitmapToMask(
+        input->view(), bitmap->view(), lo + 1, true, bitmapMask, stream, mr);
+    EXPECT_EQ(
+        readMask(*bitmapMask),
+        (std::array<bool, 7>{false, true, false, false, false, false, true}));
+
+    applyIntegerRangeToMask(
+        input->view(), lo, 0, false, bitmapMask, stream, mr);
+    EXPECT_EQ(
+        readMask(*bitmapMask),
+        (std::array<bool, 7>{false, true, false, false, false, false, false}));
+    if constexpr (sizeof(T) < sizeof(int32_t)) {
+      return;
+    }
+
+    cudf_velox::connector::hive::CudfIntegerHashSet hash(
+        input->type(), {static_cast<int64_t>(lo + 2), hi}, stream, mr);
+    // Each representation initializes the mask once. Their intersection keeps
+    // only lo + 2; NULL passes both sets but fails the range.
+    for (int first = 0; first < 3; ++first) {
+      std::unique_ptr<cudf::column> mask;
+      for (int i = 0; i < 3; ++i) {
+        switch ((first + i) % 3) {
+          case 0:
+            applyIntegerRangeToMask(
+                input->view(), lo, 0, false, mask, stream, mr);
+            break;
+          case 1:
+            applyIntegerBitmapToMask(
+                input->view(), bitmap->view(), lo, true, mask, stream, mr);
+            break;
+          case 2:
+            hash.apply(input->view(), true, mask, stream, mr);
+            break;
+        }
+      }
+      EXPECT_EQ(
+          readMask(*mask),
+          (std::array<bool, 7>{
+              false, false, true, false, false, false, false}));
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, invalidIntegerMembershipInputs) {
+  using cudf_velox::connector::hive::applyIntegerBitmapToMask;
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  auto stream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  const cudf::data_type type{cudf::type_id::INT32};
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_THROW(
+      CudfIntegerHashSet(type, {kMin + 1, kMin}, stream, mr),
+      cudf::logic_error);
+  EXPECT_THROW(
+      CudfIntegerHashSet(
+          cudf::data_type{cudf::type_id::INT16}, {1}, stream, mr),
+      cudf::logic_error);
+  CudfIntegerHashSet hash(type, {1}, stream, mr);
+  auto input = cudf::make_fixed_width_column(
+      type, 2, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto bitmap = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::UINT32},
+      1,
+      cudf::mask_state::UNALLOCATED,
+      stream,
+      mr);
+  auto check = [&](cudf::type_id id, int size, cudf::mask_state state) {
+    auto mask = cudf::make_fixed_width_column(
+        cudf::data_type{id}, size, state, stream, mr);
+    EXPECT_THROW(
+        applyIntegerRangeToMask(input->view(), 0, 1, false, mask, stream, mr),
+        cudf::logic_error);
+    EXPECT_THROW(
+        applyIntegerBitmapToMask(
+            input->view(), bitmap->view(), 0, false, mask, stream, mr),
+        cudf::logic_error);
+    EXPECT_THROW(
+        hash.apply(input->view(), false, mask, stream, mr), cudf::logic_error);
+  };
+  check(cudf::type_id::BOOL8, 1, cudf::mask_state::UNALLOCATED);
+  check(cudf::type_id::INT8, 2, cudf::mask_state::UNALLOCATED);
+  check(cudf::type_id::BOOL8, 2, cudf::mask_state::ALL_VALID);
+}
+
+TEST_F(TableScanTest, cachedIntegerHashMembership) {
+  using cudf_velox::connector::hive::applyIntegerRangeToMask;
+  using cudf_velox::connector::hive::CudfIntegerHashSet;
+  auto buildStream = cudfGlobalStreamPool().get_stream();
+  auto probeStream = cudfGlobalStreamPool().get_stream();
+  const auto mr = cudf::get_current_device_resource_ref();
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto values = makeNullableFlatVector<T>(
+        {hi,
+         lo,
+         static_cast<T>(lo + 1),
+         static_cast<T>(lo + 2),
+         0,
+         hi,
+         std::nullopt,
+         lo,
+         0});
+    // Initialize the complete validity word directly, including padding bits.
+    auto copyColumn = [&](const std::vector<T>& host) {
+      auto column = cudf::make_fixed_width_column(
+          cudf::data_type{cudf::type_to_id<T>()},
+          host.size(),
+          cudf::mask_state::ALL_VALID,
+          buildStream,
+          mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          column->mutable_view().template data<T>(),
+          host.data(),
+          host.size() * sizeof(T),
+          cudaMemcpyHostToDevice,
+          buildStream.get()));
+      buildStream.sync();
+      return column;
+    };
+    auto input = copyColumn(
+        {hi,
+         lo,
+         static_cast<T>(lo + 1),
+         static_cast<T>(lo + 2),
+         0,
+         hi,
+         0,
+         lo,
+         0});
+    const cudf::bitmask_type validity = ~(cudf::bitmask_type{1} << 6);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+        input->mutable_view().null_mask(),
+        &validity,
+        sizeof(validity),
+        cudaMemcpyHostToDevice,
+        buildStream.get()));
+    input->set_null_count(1);
+    CudfIntegerHashSet set(
+        input->type(),
+        {lo, static_cast<T>(lo + 2), static_cast<T>(lo + 2), hi},
+        buildStream,
+        mr);
+    auto slices = cudf::slice(input->view(), {1, 8}, probeStream);
+    const auto probe = slices.front();
+    const std::unordered_set<T> expectedKeys{lo, static_cast<T>(lo + 2), hi};
+    for (bool nullAllowed : {false, true}) {
+      for (bool precedingRange : {false, true}) {
+        std::unique_ptr<cudf::column> mask;
+        if (precedingRange) {
+          applyIntegerRangeToMask(probe, lo, 0, false, mask, probeStream, mr);
+        }
+        set.apply(probe, nullAllowed, mask, probeStream, mr);
+        // Reuse both the table and an existing mask; false rows stay false.
+        set.apply(probe, nullAllowed, mask, probeStream, mr);
+        std::vector<uint8_t> actual(probe.size());
+        CUDF_CUDA_TRY(cudaMemcpyAsync(
+            actual.data(),
+            mask->view().data<bool>(),
+            actual.size(),
+            cudaMemcpyDeviceToHost,
+            probeStream.get()));
+        probeStream.sync();
+        for (int i = 0; i < probe.size(); ++i) {
+          const bool isNull = values->isNullAt(i + 1);
+          const bool expected = isNull
+              ? nullAllowed && !precedingRange
+              : expectedKeys.contains(values->valueAt(i + 1)) &&
+                  (!precedingRange || values->valueAt(i + 1) <= 0);
+          EXPECT_EQ(actual[i] != 0, expected) << "row " << i;
+        }
+      }
+    }
+    CudfIntegerHashSet empty(input->type(), {}, buildStream, mr);
+    for (bool nullAllowed : {false, true}) {
+      std::unique_ptr<cudf::column> mask;
+      empty.apply(probe, nullAllowed, mask, probeStream, mr);
+      std::vector<uint8_t> actual(probe.size());
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+          actual.data(),
+          mask->view().data<bool>(),
+          actual.size(),
+          cudaMemcpyDeviceToHost,
+          probeStream.get()));
+      probeStream.sync();
+      for (int i = 0; i < probe.size(); ++i) {
+        EXPECT_EQ(actual[i] != 0, nullAllowed && values->isNullAt(i + 1));
+      }
+    }
+  };
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, dynamicFilterWithUnorderedHashKeys) {
+  // A CPU producer can supply hash keys in arbitrary order. The first group
+  // contains a match below the first key.
+  checkDynamicFilterScan(
+      false,
+      [](auto& source, auto split) {
+        source.addDynamicFilter(
+            0,
+            std::make_shared<common::BigintValuesUsingHashTable>(
+                3, 90, std::vector<int64_t>{50, 3, 90}, false));
+        source.addSplit(split);
+      },
+      {3, 50, 90});
+}
+
+TEST_F(TableScanTest, dynamicFilterOnAliases) {
+  // A late filter on the second alias must preserve the first exact set.
+  for (auto mode :
+       {DynamicFilterMode::kFilterRows, DynamicFilterMode::kPruneRowGroups}) {
+    for (bool reverse : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "prune={}, reverse={}",
+              mode == DynamicFilterMode::kPruneRowGroups,
+              reverse));
+      checkDynamicFilterScan(
+          true,
+          [&](auto& source, auto split) {
+            auto exact = [&] {
+              source.addDynamicFilter(
+                  0, common::createBigintValues({3, 90}, false));
+            };
+            auto range = [&] {
+              source.addDynamicFilter(
+                  1, std::make_shared<common::BigintRange>(1, 60, false), mode);
+            };
+            if (reverse) {
+              range();
+              source.addSplit(split);
+              exact();
+            } else {
+              exact();
+              source.addSplit(split);
+              range();
+            }
+          },
+          {3});
+    }
+  }
+}
+
+TEST_F(TableScanTest, dynamicFilterOnPartitionAliases) {
+  const config::ConfigBase properties{{}};
+  auto context = makeConnectorQueryCtx(&properties);
+  auto connector = ::facebook::velox::connector::ConnectorRegistry::tryGet(
+      kCudfHiveConnectorId);
+  auto key = HiveConnectorTestBase::partitionKey("part", BIGINT());
+  auto source = connector->createDataSource(
+      ROW({"a", "b"}, BIGINT()),
+      makeTableHandle(),
+      {{"a", key}, {"b", key}},
+      context.get());
+  source->addDynamicFilter(0, common::createBigintValues({3, 90}, false));
+  source->addDynamicFilter(1, common::createBigintValues({3, 50}, false));
+  // Only the second alias accepts 50. The intersection must reject the split
+  // before attempting to open the file.
+  source->addSplit(makePartitionedSplit("/missing.parquet", {{"part", "50"}}));
+  ContinueFuture future;
+  EXPECT_EQ(source->next(100, future).value(), nullptr);
+}
+
+TEST_F(TableScanTest, dynamicFilterWithDisjointSets) {
+  // Merging disjoint sets after the reader is open requires an AST that
+  // rejects every decoded row, even when no footer pruning is possible.
+  checkDynamicFilterScan(
+      false,
+      [](auto& source, auto split) {
+        source.addSplit(split);
+        common::FilterPtr filter = common::createBigintValues({3, 90}, false);
+        common::Filter::merge(
+            common::createBigintValues({4, 50}, false), filter);
+        ASSERT_EQ(filter->kind(), common::FilterKind::kAlwaysFalse);
+        source.addDynamicFilter(0, filter);
+      },
+      {});
+}
+
+TEST_F(TableScanTest, exactDynamicFilterUsesInputType) {
+  auto check = [&]<typename T>() {
+    const T lo = std::numeric_limits<T>::min();
+    const T hi = std::numeric_limits<T>::max();
+    auto input = makeRowVector(
+        {"c0", "c1", "c2", "c3"},
+        {makeNullableFlatVector<T>({lo, 0, 1, hi, std::nullopt, lo, hi}),
+         makeFlatVector<T>(
+             {static_cast<T>(lo + 10),
+              static_cast<T>(lo + 20),
+              static_cast<T>(lo + 30),
+              static_cast<T>(lo + 40),
+              static_cast<T>(lo + 50),
+              lo,
+              static_cast<T>(lo + 51)}),
+         makeNullableFlatVector<int64_t>(
+             {std::nullopt, 1, 2, 3, std::nullopt, 1, 3}),
+         makeFlatVector<int64_t>(7, [](auto) { return 0; })});
+    auto file = TempFilePath::create();
+    writeToFile(file->getPath(), input);
+    auto properties = std::make_shared<config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{});
+    ::facebook::velox::connector::ConnectorQueryCtx ctx(
+        pool_.get(),
+        pool_.get(),
+        properties.get(),
+        nullptr,
+        common::PrefixSortConfig{},
+        nullptr,
+        nullptr,
+        "query",
+        "task",
+        "scan",
+        0,
+        "");
+    auto connector = ::facebook::velox::connector::ConnectorRegistry::tryGet(
+        kCudfHiveConnectorId);
+    for (bool lateRange : {false, true}) {
+      for (bool nullAllowed : {false, true}) {
+        auto source = connector->createDataSource(
+            asRowType(input->type()),
+            makeTableHandle("t", asRowType(input->type())),
+            HiveConnectorTestBase::allRegularColumns(asRowType(input->type())),
+            &ctx);
+        const std::vector<int64_t> values{
+            std::numeric_limits<int64_t>::min(),
+            lo,
+            hi,
+            std::numeric_limits<int64_t>::max()};
+        auto sorted = values;
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        source->addDynamicFilter(
+            0, common::createBigintValues(sorted, nullAllowed));
+        source->addDynamicFilter(
+            1,
+            common::createBigintValues(
+                {lo + 10, lo + 20, lo + 40, lo + 50}, false));
+        if (lateRange) {
+          std::vector<std::unique_ptr<common::BigintRange>> ranges;
+          for (int64_t key : {1, 3}) {
+            ranges.push_back(
+                std::make_unique<common::BigintRange>(key, key, false));
+          }
+          source->addDynamicFilter(
+              2,
+              std::make_shared<common::BigintMultiRange>(
+                  std::move(ranges), nullAllowed));
+        } else {
+          source->addDynamicFilter(
+              2, common::createBigintValues({1, 3}, nullAllowed));
+        }
+        for (int split = 0; split < 2; ++split) {
+          if (lateRange) {
+            source->addDynamicFilter(
+                0, std::make_shared<common::BigintRange>(lo, hi, true));
+          }
+          source->addDynamicFilter(
+              3,
+              std::make_shared<common::BigintRange>(0, 2, false),
+              facebook::velox::connector::DynamicFilterMode::kPruneRowGroups);
+          source->addSplit(makeCudfHiveConnectorSplit(file->getPath()));
+          // Late pruning bounds must not become a row predicate, including
+          // when another column requires the MultiRange AST path.
+          source->addDynamicFilter(
+              3,
+              std::make_shared<common::BigintRange>(1, 2, false),
+              facebook::velox::connector::DynamicFilterMode::kPruneRowGroups);
+          if (lateRange) {
+            // A prepared reader still owns the old, wider Range snapshot.
+            source->addDynamicFilter(
+                0, std::make_shared<common::BigintRange>(lo, 0, nullAllowed));
+          }
+          std::vector<RowVectorPtr> actual;
+          ContinueFuture future;
+          while (auto next = source->next(100, future)) {
+            if (!*next) {
+              break;
+            }
+            auto gpu = std::dynamic_pointer_cast<CudfVector>(*next);
+            actual.push_back(
+                with_arrow::toVeloxColumn(
+                    gpu->getTableView(),
+                    pool_.get(),
+                    asRowType(input->type()),
+                    gpu->stream(),
+                    cudf::get_current_device_resource_ref()));
+            gpu->stream().sync();
+          }
+          const T second = lateRange ? 0 : hi;
+          const T secondC1 = lo + (lateRange ? 20 : 40);
+          const int64_t secondC2 = lateRange ? 1 : 3;
+          auto expected = makeRowVector(
+              {"c0", "c1", "c2", "c3"},
+              {nullAllowed
+                   ? makeNullableFlatVector<T>({lo, second, std::nullopt})
+                   : makeNullableFlatVector<T>({second}),
+               nullAllowed ? makeFlatVector<T>(
+                                 {static_cast<T>(lo + 10),
+                                  secondC1,
+                                  static_cast<T>(lo + 50)})
+                           : makeFlatVector<T>({secondC1}),
+               nullAllowed ? makeNullableFlatVector<int64_t>(
+                                 {std::nullopt, secondC2, std::nullopt})
+                           : makeNullableFlatVector<int64_t>({secondC2}),
+               makeFlatVector<int64_t>(
+                   nullAllowed ? 3 : 1, [](auto) { return 0; })});
+          ::facebook::velox::exec::test::assertEqualResults({expected}, actual);
+        }
+      }
+    }
+  };
+  check.template operator()<int8_t>();
+  check.template operator()<int16_t>();
+  check.template operator()<int32_t>();
+  check.template operator()<int64_t>();
+}
+
+TEST_F(TableScanTest, cpuDateJoinWithCudfUnregistered) {
+  unregisterCudf();
+  SCOPE_EXIT {
+    registerCudf();
+  };
+  auto input =
+      makeNamedRowVector("day", makeFlatVector<int32_t>({1, 2}, DATE()));
+  auto build = makeNamedRowVector("b", makeFlatVector<int32_t>({2}, DATE()));
+  auto file = TempFilePath::create();
+  writeToFile(file->getPath(), input);
+  auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+  auto rhs = PlanBuilder(ids, pool_.get()).values({build}).planNode();
+  auto type = asRowType(input->type());
+  core::PlanNodeId scanId;
+  auto plan = PlanBuilder(ids, pool_.get())
+                  .startTableScan()
+                  .connectorId(kCudfHiveConnectorId)
+                  .outputType(type)
+                  .dataColumns(type)
+                  .assignments(HiveConnectorTestBase::allRegularColumns(type))
+                  .endTableScan()
+                  .capturePlanNodeId(scanId)
+                  .hashJoin({"day"}, {"b"}, rhs, "", {"day"})
+                  .planNode();
+  auto task = AssertQueryBuilder(plan)
+                  .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                  .assertResults(makeNamedRowVector(
+                      "day", makeFlatVector<int32_t>({2}, DATE())));
+  EXPECT_TRUE(toPlanStats(task->taskStats())
+                  .at(scanId)
+                  .dynamicFilterStats.producerNodeIds.empty());
+}
+
+TEST_F(TableScanTest, rejectsDynamicFiltersItCannotApply) {
+  auto physicalProbe = makeRowVector(
+      {"c0"}, {makeFlatVector<int64_t>({100, 200}, DECIMAL(18, 2))});
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), physicalProbe);
+
+  auto checkJoin = [&](const TypePtr& scanType,
+                       bool useGpuJoin,
+                       const char* expectedError) {
+    auto rowType = ROW("c0", scanType);
+    auto build =
+        makeRowVector({"c0"}, {makeFlatVector<int64_t>({100}, scanType)});
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto buildSide = PlanBuilder(planNodeIdGenerator, pool_.get())
+                         .values({build})
+                         .project({"c0 AS u_key"})
+                         .planNode();
+    core::PlanNodeId scanId;
+    core::PlanNodeId joinId;
+    auto plan =
+        PlanBuilder(planNodeIdGenerator, pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .outputType(rowType)
+            .dataColumns(rowType)
+            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .hashJoin(
+                {"c0"},
+                {"u_key"},
+                buildSide,
+                "",
+                {"c0"},
+                useGpuJoin ? core::JoinType::kInner
+                           : core::JoinType::kCountingLeftSemiFilter,
+                /*nullAware=*/false,
+                /*nullAsValue=*/false)
+            .capturePlanNodeId(joinId)
+            .planNode();
+
+    AssertQueryBuilder query(plan);
+    query.config(CudfConfig::kCudfEnabled, "true")
+        .splits(scanId, makeCudfHiveConnectorSplits({filePath}));
+    if (expectedError) {
+      VELOX_ASSERT_THROW(query.copyResults(pool_.get()), expectedError);
+    } else {
+      auto expected =
+          makeRowVector({"c0"}, {makeFlatVector<int64_t>({100}, scanType)});
+      auto task = query.assertResults(expected);
+      const auto stats = toPlanStats(task->taskStats());
+      EXPECT_TRUE(stats.at(joinId).operatorStats.count(
+          useGpuJoin ? "CudfHashJoinProbe" : "HashProbe"));
+      EXPECT_TRUE(stats.at(scanId).dynamicFilterStats.producerNodeIds.empty());
+    }
+  };
+
+  {
+    auto& config = CudfConfig::getInstance();
+    const auto previousFallback = config.allowCpuFallback;
+    unregisterCudf();
+    config.allowCpuFallback = true;
+    registerCudf();
+    SCOPE_EXIT {
+      unregisterCudf();
+      config.allowCpuFallback = previousFallback;
+      registerCudf();
+    };
+    checkJoin(DECIMAL(18, 2), false, nullptr);
+  }
+  checkJoin(DECIMAL(18, 2), true, nullptr);
+  checkJoin(BIGINT(), true, "column type does not match dynamic filter type");
+}
+
+TEST_F(TableScanTest, exactDynamicFilterCanReplaceInnerJoin) {
+  struct TestCase {
+    std::vector<std::string> layout;
+    std::string selection;
+    std::string joinFilter{};
+    bool nullAsValue{false};
+    bool canReplace{false};
+  };
+  const std::vector<TestCase> cases = {
+      {.layout = {"p_value", "p_key"},
+       .selection = "t.p_value, t.p_key",
+       .canReplace = true},
+      {.layout = {"p_key", "b_value"}, .selection = "t.p_key, u.b_value"},
+      {.layout = {}, .selection = "count(*)", .canReplace = true},
+      {.layout = {"p_key"},
+       .selection = "t.p_key",
+       .joinFilter = "p_value < b_value"},
+      {.layout = {"p_key", "p_key"}, .selection = "t.p_key, t.p_key"},
+      {.layout = {"p_key"}, .selection = "t.p_key", .nullAsValue = true},
+  };
+  for (int64_t keyScale : {1, 1'000'000}) {
+    auto probe = makeRowVector(
+        {"p_key", "p_value"},
+        {makeNullableFlatVector<int64_t>(
+             {keyScale,
+              2 * keyScale,
+              2 * keyScale,
+              3 * keyScale,
+              5 * keyScale,
+              std::nullopt}),
+         makeFlatVector<int64_t>({6, 5, 4, 3, 2, 1})});
+    auto file = TempFilePath::create();
+    writeToFile(file->getPath(), probe);
+    createDuckDbTable("t", {probe});
+    for (bool duplicate : {false, true}) {
+      auto build = makeRowVector(
+          {"b_key", "b_value"},
+          {makeNullableFlatVector<int64_t>(
+               {2 * keyScale, (duplicate ? 2 : 5) * keyScale, std::nullopt}),
+           makeFlatVector<int64_t>({5, 1, 0})});
+      createDuckDbTable("u", {build});
+      for (const auto& test : cases) {
+        SCOPED_TRACE(
+            fmt::format(
+                "keyScale: {}, duplicate: {}, selection: {}, joinFilter: {}, nullAsValue: {}",
+                keyScale,
+                duplicate,
+                test.selection,
+                test.joinFilter,
+                test.nullAsValue));
+        auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+        auto buildBuilder = PlanBuilder(ids, pool_.get()).values({build});
+        if (test.nullAsValue) {
+          buildBuilder.filter("b_key IS NOT NULL");
+        }
+        auto buildPlan = buildBuilder.planNode();
+        core::PlanNodeId scanId;
+        core::PlanNodeId joinId;
+        auto builder = PlanBuilder(ids, pool_.get());
+        builder.startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .tableHandle(makeTableHandle("t", probe->rowType()))
+            .outputType(probe->rowType())
+            .assignments(
+                HiveConnectorTestBase::allRegularColumns(probe->rowType()))
+            .endTableScan()
+            .capturePlanNodeId(scanId);
+        if (test.nullAsValue) {
+          builder.filter("p_key IS NOT NULL");
+        }
+        builder
+            .hashJoin(
+                {"p_key"},
+                {"b_key"},
+                buildPlan,
+                test.joinFilter,
+                test.layout,
+                core::JoinType::kInner,
+                /*nullAware=*/false,
+                test.nullAsValue)
+            .capturePlanNodeId(joinId);
+        if (test.layout.empty()) {
+          builder.partialAggregation({}, {"count(1) AS n"})
+              .localPartition({})
+              .finalAggregation();
+        }
+        auto task =
+            AssertQueryBuilder(builder.planNode(), duckDbQueryRunner_)
+                .maxDrivers(4)
+                .splits(scanId, makeCudfHiveConnectorSplits({file}))
+                .assertResults(
+                    fmt::format(
+                        "SELECT {} FROM t JOIN u ON t.p_key=u.b_key {}",
+                        test.selection,
+                        test.joinFilter.empty() ? ""
+                                                : "WHERE " + test.joinFilter));
+        const auto stats = toPlanStats(task->taskStats());
+        EXPECT_EQ(
+            stats.at(joinId).customStats.count(
+                "replacedWithDynamicFilterRows") != 0,
+            !duplicate && test.canReplace);
+        if (test.nullAsValue) {
+          EXPECT_EQ(
+              stats.at(joinId).customStats.count("dynamicFiltersProduced"), 0);
+        } else {
+          EXPECT_GT(
+              stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 0);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(TableScanTest, rowGroupFilterKeepsFullJoin) {
+  auto probe = makeRowVector(
+      {"p_key"}, {makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt})});
+  auto build = makeRowVector(
+      {"b_key", "b_value"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  auto probeFile = TempFilePath::create();
+  auto buildFile = TempFilePath::create();
+  writeToFile(probeFile->getPath(), probe);
+  writeToFile(buildFile->getPath(), build);
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {build});
+  struct TestCase {
+    const char* name;
+    bool filterBuildScan{false};
+    bool filterAfterExchange{false};
+    bool probeOnly{false};
+    bool filterProbeNulls{false};
+    uint64_t expectedScanRows{4};
+  };
+  const TestCase cases[] = {
+      {.name = "unfiltered"},
+      {.name = "filter build scan", .filterBuildScan = true},
+      {.name = "probe-only output", .probeOnly = true, .expectedScanRows = 2},
+      {.name = "filter after exchange", .filterAfterExchange = true},
+      {.name = "static probe filter",
+       .filterProbeNulls = true,
+       .expectedScanRows = 3},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.name);
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    common::SubfieldFilters filters;
+    if (test.filterBuildScan) {
+      filters.emplace(
+          common::Subfield("b_key"),
+          std::make_shared<common::BigintRange>(1, 1, false));
+    }
+    core::PlanNodeId buildScanId;
+    auto buildBuilder = PlanBuilder(ids, pool_.get());
+    buildBuilder.startTableScan()
+        .connectorId(kCudfHiveConnectorId)
+        .tableHandle(makeTableHandle("u", build->rowType(), std::move(filters)))
+        .outputType(build->rowType())
+        .assignments(HiveConnectorTestBase::allRegularColumns(build->rowType()))
+        .endTableScan()
+        .capturePlanNodeId(buildScanId)
+        .project({"b_key", "b_value"})
+        .localPartition({});
+    if (test.filterAfterExchange) {
+      buildBuilder.filter("b_key = 1");
+    }
+    core::PlanNodeId scanId;
+    core::PlanNodeId joinId;
+    common::SubfieldFilters probeFilters;
+    if (test.filterProbeNulls) {
+      probeFilters.emplace(
+          common::Subfield("p_key"), std::make_unique<common::IsNotNull>());
+    }
+    auto plan =
+        PlanBuilder(ids, pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .tableHandle(
+                makeTableHandle("t", probe->rowType(), std::move(probeFilters)))
+            .outputType(probe->rowType())
+            .assignments(
+                HiveConnectorTestBase::allRegularColumns(probe->rowType()))
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .hashJoin(
+                {"p_key"},
+                {"b_key"},
+                buildBuilder.planNode(),
+                "",
+                test.probeOnly ? std::vector<std::string>{"p_key"}
+                               : std::vector<std::string>{"p_key", "b_value"},
+                core::JoinType::kInner)
+            .capturePlanNodeId(joinId)
+            .planNode();
+    auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .splits(scanId, makeCudfHiveConnectorSplits({probeFile}))
+            .splits(buildScanId, makeCudfHiveConnectorSplits({buildFile}))
+            .assertResults(
+                fmt::format(
+                    "SELECT t.p_key{} FROM t JOIN u ON t.p_key=u.b_key{}",
+                    test.probeOnly ? "" : ", u.b_value",
+                    test.filterBuildScan || test.filterAfterExchange
+                        ? " WHERE u.b_key=1"
+                        : ""));
+    const auto stats = toPlanStats(task->taskStats());
+    EXPECT_GT(stats.at(joinId).customStats.at("dynamicFiltersProduced").sum, 0);
+    if (!test.probeOnly) {
+      EXPECT_GT(
+          stats.at(scanId)
+              .customStats.at("cudfDynamicFilterSkippedBatches")
+              .sum,
+          0);
+    }
+    EXPECT_EQ(stats.at(scanId).outputRows, test.expectedScanRows);
+  }
+}
+
+TEST_F(TableScanTest, mergedRowGroupAndExactFilters) {
+  auto& config = CudfConfig::getInstance();
+  const bool previous = std::exchange(config.concatOptimizationEnabled, true);
+  SCOPE_EXIT {
+    config.concatOptimizationEnabled = previous;
+  };
+
+  auto rowType = ROW("c0", BIGINT());
+  auto probe = makeRowVector(
+      {"c0"}, {makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt})});
+  auto firstBuild = makeRowVector(
+      {"c0", "payload"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 20})});
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), probe);
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {firstBuild});
+  for (auto keys :
+       {std::vector<int64_t>{2},
+        std::vector<int64_t>{3},
+        std::vector<int64_t>{2, 2}}) {
+    SCOPED_TRACE(fmt::format("keys: {}", fmt::join(keys, ", ")));
+    auto secondBuild = makeRowVector({"c0"}, {makeFlatVector<int64_t>(keys)});
+    createDuckDbTable("v", {secondBuild});
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    auto firstBuildSide = PlanBuilder(ids, pool_.get())
+                              .values({firstBuild})
+                              .project({"c0 AS u_key", "payload"})
+                              .planNode();
+    auto secondBuildSide = PlanBuilder(ids, pool_.get())
+                               .values({secondBuild})
+                               .project({"c0 AS v_key"})
+                               .planNode();
+    for (const bool boundsFirst : {true, false}) {
+      SCOPED_TRACE(boundsFirst);
+      core::PlanNodeId scanId;
+      core::PlanNodeId joinId;
+      PlanBuilder builder(ids, pool_.get());
+      builder.startTableScan()
+          .connectorId(kCudfHiveConnectorId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .capturePlanNodeId(scanId);
+      if (boundsFirst) {
+        builder
+            .hashJoin({"c0"}, {"u_key"}, firstBuildSide, "", {"c0", "payload"})
+            .hashJoin({"c0"}, {"v_key"}, secondBuildSide, "", {"c0", "payload"})
+            .capturePlanNodeId(joinId);
+      } else {
+        builder.hashJoin({"c0"}, {"v_key"}, secondBuildSide, "", {"c0"})
+            .capturePlanNodeId(joinId)
+            .hashJoin({"c0"}, {"u_key"}, firstBuildSide, "", {"c0", "payload"});
+      }
+      auto plan = builder.planNode();
+      auto task =
+          AssertQueryBuilder(plan, duckDbQueryRunner_)
+              .splits(scanId, makeCudfHiveConnectorSplits({filePath}))
+              .assertResults(
+                  "SELECT t.c0, u.payload FROM t JOIN u ON t.c0=u.c0 JOIN v ON t.c0=v.c0");
+      const auto stats = toPlanStats(task->taskStats());
+      EXPECT_GE(
+          stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 2);
+      // The join on v_key can be replaced only after the merged predicate is
+      // fully enforced. Keeping the pruning-only marker would leak keys 1
+      // and 3.
+      if (keys.size() == 2) {
+        // Both joins keep probing. Their merged bounds only prune groups.
+        EXPECT_EQ(stats.at(scanId).outputRows, probe->size());
+        EXPECT_FALSE(stats.at(joinId).customStats.contains(
+            "replacedWithDynamicFilterRows"));
+        continue;
+      }
+      EXPECT_EQ(stats.at(scanId).outputRows, keys.front() == 2 ? 1 : 0);
+      if (keys.front() == 2) {
+        EXPECT_GT(
+            stats.at(joinId)
+                .customStats.at("replacedWithDynamicFilterRows")
+                .sum,
+            0);
+      }
+    }
+  }
+}
+
+TEST_F(TableScanTest, dynamicFilterStopsAtCpuScanConversion) {
+  const std::string cpuConnectorId{"cpu-hive-dynamic-filter"};
+  facebook::velox::connector::hive::HiveConnectorFactory factory;
+  auto cpuConnector = factory.newConnector(
+      cpuConnectorId,
+      std::make_shared<config::ConfigBase>(
+          std::unordered_map<std::string, std::string>{}),
+      ioExecutor_.get());
+  ConnectorRegistry::global().insert(cpuConnectorId, cpuConnector);
+  SCOPE_EXIT {
+    ConnectorRegistry::global().erase(cpuConnectorId);
+  };
+
+  auto rowType = ROW({"c0", "c1"}, {BIGINT(), BIGINT()});
+  auto probe = makeRowVector(
+      {"c0", "c1"},
+      {makeFlatVector<int64_t>({101, 102, 103, 104}),
+       makeFlatVector<int64_t>({1, 2, 3, 4})});
+  auto build = makeRowVector({"c0"}, {makeFlatVector<int64_t>({2, 4})});
+  auto filePath = TempFilePath::create();
+  writeToFile(filePath->getPath(), probe);
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {build});
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto buildSide = PlanBuilder(planNodeIdGenerator, pool_.get())
+                       .values({build})
+                       .project({"c0 AS u_key"})
+                       .planNode();
+  core::PlanNodeId scanId;
+  core::PlanNodeId joinId;
+  auto plan =
+      PlanBuilder(planNodeIdGenerator, pool_.get())
+          .startTableScan()
+          .connectorId(cpuConnectorId)
+          .outputType(rowType)
+          .dataColumns(rowType)
+          .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+          .endTableScan()
+          .capturePlanNodeId(scanId)
+          .hashJoin(
+              {"c1"},
+              {"u_key"},
+              buildSide,
+              "",
+              {"c0", "c1"},
+              core::JoinType::kInner)
+          .capturePlanNodeId(joinId)
+          .planNode();
+  std::vector<std::shared_ptr<ConnectorSplit>> splits{
+      facebook::velox::connector::hive::HiveConnectorSplitBuilder(
+          filePath->getPath())
+          .connectorId(cpuConnectorId)
+          .fileFormat(dwio::common::FileFormat::PARQUET)
+          .build()};
+
+  auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .maxDrivers(2)
+          .splits(scanId, splits)
+          .assertResults("SELECT t.c0, t.c1 FROM t JOIN u ON t.c1 = u.c0");
+  const auto stats = toPlanStats(task->taskStats());
+  EXPECT_TRUE(stats.at(joinId).operatorStats.count("CudfFromVelox"));
+  EXPECT_EQ(stats.at(joinId).customStats.count("dynamicFiltersProduced"), 0);
+  EXPECT_EQ(stats.at(scanId).customStats.count("dynamicFiltersAccepted"), 0);
+  EXPECT_EQ(stats.at(scanId).outputRows, probe->size());
+}
+
 TEST_F(TableScanTest, decimalSubfieldFilter) {
   auto rowType = ROW({"c0", "c1"}, {DECIMAL(5, 2), BIGINT()});
   auto vector = makeRowVector(
@@ -3844,6 +5812,240 @@ TEST_F(TableScanTest, unsupportedScanOutputFallsBack) {
 // enableStoreDecimalAsInteger is true, and cuDF's reader maps INT32 decimals
 // to DECIMAL32. Velox short decimals are always DECIMAL64, so the scan output
 // must be cast from DECIMAL32 to DECIMAL64.
+TEST_F(TableScanTest, dynamicFilterWidensIntegerFileColumn) {
+  const int64_t wideValue = int64_t{std::numeric_limits<int32_t>::max()} + 1;
+  auto narrowFile = TempFilePath::create();
+  auto wideFile = TempFilePath::create();
+  writeToFile(
+      narrowFile->getPath(),
+      makeNamedRowVector(
+          "key", makeNullableFlatVector<int32_t>({1, 2, 3, std::nullopt})));
+  writeToFile(
+      wideFile->getPath(),
+      makeNamedRowVector("key", makeFlatVector<int64_t>({1, 2, 4, wideValue})));
+  const auto rowType = ROW("key", BIGINT());
+  const std::vector<std::pair<std::vector<int64_t>, std::vector<int64_t>>>
+      cases{
+          {{1}, {1, 1}},
+          {{1, 3}, {1, 3, 1}},
+          {{1, wideValue}, {1, 1, wideValue}},
+      };
+  for (const auto& [keys, expected] : cases) {
+    for (const bool narrowFirst : {false, true}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "keys: {}, narrowFirst: {}", fmt::join(keys, ", "), narrowFirst));
+      auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+      auto build = PlanBuilder(ids, pool_.get())
+                       .values({makeNamedRowVector(
+                           "build_key", makeFlatVector<int64_t>(keys))})
+                       .planNode();
+      core::PlanNodeId scanId;
+      auto plan =
+          PlanBuilder(ids, pool_.get())
+              .startTableScan()
+              .connectorId(kCudfHiveConnectorId)
+              .outputType(rowType)
+              .tableHandle(makeTableHandle("parquet_table", rowType))
+              .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+              .endTableScan()
+              .capturePlanNodeId(scanId)
+              .hashJoin(
+                  {"key"},
+                  {"build_key"},
+                  build,
+                  "",
+                  {"key"},
+                  core::JoinType::kInner)
+              .planNode();
+      auto task = AssertQueryBuilder(plan)
+                      .maxDrivers(1)
+                      .splits(
+                          scanId,
+                          makeCudfHiveConnectorSplits(
+                              narrowFirst ? std::vector{narrowFile, wideFile}
+                                          : std::vector{wideFile, narrowFile}))
+                      .assertResults(makeNamedRowVector(
+                          "key", makeFlatVector<int64_t>(expected)));
+      EXPECT_GT(
+          toPlanStats(task->taskStats())
+              .at(scanId)
+              .customStats.at("dynamicFiltersAccepted")
+              .sum,
+          0);
+    }
+  }
+}
+
+TEST_F(TableScanTest, dynamicFilterWithAmbiguousColumnCase) {
+  for (const int64_t lowerCaseValue : {3, 100}) {
+    SCOPED_TRACE(lowerCaseValue);
+    auto file = TempFilePath::create();
+    writeToFile(
+        file->getPath(),
+        makeRowVector(
+            {"K", "k"},
+            {makeFlatVector<int64_t>({3, 100}),
+             makeFlatVector<int64_t>({lowerCaseValue, lowerCaseValue})}));
+    const auto rowType = ROW("k", BIGINT());
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    auto build = PlanBuilder(ids, pool_.get())
+                     .values({makeNamedRowVector(
+                         "build_key", makeFlatVector<int64_t>({3}))})
+                     .planNode();
+    core::PlanNodeId scanId;
+    auto plan =
+        PlanBuilder(ids, pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .outputType(rowType)
+            .tableHandle(makeTableHandle("parquet_table", rowType))
+            .assignments(HiveConnectorTestBase::allRegularColumns(rowType))
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .hashJoin(
+                {"k"}, {"build_key"}, build, "", {"k"}, core::JoinType::kInner)
+            .planNode();
+    auto task =
+        AssertQueryBuilder(plan)
+            .maxDrivers(1)
+            .connectorSessionProperty(
+                kCudfHiveConnectorId,
+                hive::HiveConfig::kFileColumnNamesReadAsLowerCaseSession,
+                "true")
+            .splits(scanId, makeCudfHiveConnectorSplits({file}))
+            .assertResults(
+                makeNamedRowVector("k", makeFlatVector<int64_t>({3})));
+    const auto stats = toPlanStats(task->taskStats());
+    EXPECT_GT(stats.at(scanId).customStats.at("dynamicFiltersAccepted").sum, 0);
+    EXPECT_EQ(
+        stats.at(scanId)
+            .customStats.at("cudfDynamicFilterSkippedRowGroups")
+            .sum,
+        0);
+  }
+}
+
+TEST_F(TableScanTest, dynamicFilterUsesLiteralColumnName) {
+  for (const auto* name : {"key.name", "key[0]"}) {
+    SCOPED_TRACE(name);
+    auto file = TempFilePath::create();
+    auto data = makeNamedRowVector(name, makeFlatVector<int64_t>({1, 2, 3}));
+    writeToFile(file->getPath(), data);
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    auto build = PlanBuilder(ids, pool_.get())
+                     .values({makeNamedRowVector(
+                         "build_key", makeFlatVector<int64_t>({1, 3}))})
+                     .planNode();
+    core::PlanNodeId scanId;
+    auto plan =
+        PlanBuilder(ids, pool_.get())
+            .startTableScan()
+            .connectorId(kCudfHiveConnectorId)
+            .outputType(ROW("probe_key", BIGINT()))
+            .tableHandle(makeTableHandle("parquet_table", data->rowType()))
+            .assignments({
+                {"probe_key",
+                 HiveConnectorTestBase::regularColumn(name, BIGINT())},
+            })
+            .endTableScan()
+            .capturePlanNodeId(scanId)
+            .hashJoin(
+                {"probe_key"},
+                {"build_key"},
+                build,
+                "",
+                {"probe_key"},
+                core::JoinType::kInner)
+            .planNode();
+    AssertQueryBuilder(plan)
+        .maxDrivers(1)
+        .splits(scanId, makeCudfHiveConnectorSplits({file}))
+        .assertResults(
+            makeNamedRowVector("probe_key", makeFlatVector<int64_t>({1, 3})));
+  }
+}
+
+TEST_F(TableScanTest, dynamicPartitionFilterSkipsSplitBeforeOpeningFile) {
+  const config::ConfigBase properties{{}};
+  auto context = makeConnectorQueryCtx(&properties);
+  const auto connector = ConnectorRegistry::tryGet(kCudfHiveConnectorId);
+  ASSERT_NE(connector, nullptr);
+  const auto outputType = ROW({"value", "partition_alias"}, BIGINT());
+  const auto tableHandle =
+      makeTableHandle("parquet_table", ROW("value", BIGINT()));
+  const facebook::velox::connector::ColumnHandleMap assignments{
+      {"value", HiveConnectorTestBase::regularColumn("value", BIGINT())},
+      {"partition_alias",
+       HiveConnectorTestBase::partitionKey("partition.key", BIGINT())}};
+  auto file = TempFilePath::create();
+  const auto missingPath = file->getPath() + ".missing";
+  for (const auto& value :
+       {std::optional<std::string>{"6"}, std::optional<std::string>{}}) {
+    SCOPED_TRACE(value.value_or("NULL"));
+    auto source = connector->createDataSource(
+        outputType, tableHandle, assignments, context.get());
+    source->addDynamicFilter(1, common::createBigintValues({5, 7}, false));
+    source->addSplit(
+        makePartitionedSplit(missingPath, {{"partition.key", value}}));
+    ContinueFuture future;
+    auto result = source->next(100, future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, nullptr);
+    EXPECT_EQ(source->getCompletedBytes(), 0);
+    EXPECT_EQ(source->getRuntimeStats().at("skippedSplits").sum, 1);
+  }
+}
+
+TEST_F(TableScanTest, dynamicPartitionFilterChecksPreparedSplit) {
+  auto file = TempFilePath::create();
+  writeToFile(
+      file->getPath(),
+      makeNamedRowVector("value", makeFlatVector<int64_t>({10, 20})));
+  const config::ConfigBase properties{{}};
+  auto context = makeConnectorQueryCtx(&properties);
+  const auto connector = ConnectorRegistry::tryGet(kCudfHiveConnectorId);
+  const auto outputType = ROW({"value", "partition_alias"}, BIGINT());
+  const auto tableHandle =
+      makeTableHandle("parquet_table", ROW("value", BIGINT()));
+  const facebook::velox::connector::ColumnHandleMap assignments{
+      {"value", HiveConnectorTestBase::regularColumn("value", BIGINT())},
+      {"partition_alias",
+       HiveConnectorTestBase::partitionKey("partition.key", BIGINT())}};
+  const auto makeSource = [&]() {
+    return connector->createDataSource(
+        outputType, tableHandle, assignments, context.get());
+  };
+  for (const bool adoptPrepared : {false, true}) {
+    SCOPED_TRACE(adoptPrepared);
+    auto prepared = makeSource();
+    prepared->addSplit(
+        makePartitionedSplit(file->getPath(), {{"partition.key", "6"}}));
+    auto source = adoptPrepared ? makeSource() : std::move(prepared);
+    source->addDynamicFilter(1, common::createBigintValues({5, 7}, false));
+    if (adoptPrepared) {
+      source->setFromDataSource(std::move(prepared));
+    }
+    ContinueFuture future;
+    const auto result = source->next(100, future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, nullptr);
+    EXPECT_EQ(source->getRuntimeStats().at("skippedSplits").sum, 1);
+    EXPECT_FALSE(source->getRuntimeStats().contains("processedSplits"));
+  }
+
+  // A late filter accepting NULL must retain a prepared NULL partition.
+  auto source = makeSource();
+  source->addSplit(
+      makePartitionedSplit(file->getPath(), {{"partition.key", std::nullopt}}));
+  source->addDynamicFilter(1, common::createBigintValues({5, 7}, true));
+  ContinueFuture future;
+  const auto result = source->next(100, future);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(*result, nullptr);
+  EXPECT_EQ((*result)->size(), 2);
+}
+
 TEST_F(TableScanTest, lowPrecisionDecimalScan) {
   auto rowType = ROW({"d"}, {DECIMAL(7, 2)});
   auto vector = makeNamedRowVector(

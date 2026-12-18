@@ -4,6 +4,14 @@ The UCX Exchange is a replacement for the inter-worker velox exchange that happe
 
 The velox UCX exchange implements all the necessary components to efficiently transfer cudf-vectors between tasks. At the core is a UCXX based transfer that directly copies the raw vector data from GPU memory to GPU memory.
 
+## Receive queue backpressure
+
+`cudf.ucx_receive_queue_bytes` is a non-negative byte threshold per UCX exchange client (one receive queue shared by the task pipeline's consumers and upstream sources). It defaults to `0`, which keeps count-only backpressure. A query can override the worker default, including setting it back to `0`. This setting is independent of the standard exchange buffer budget, UCX sender chunking, and receiver decode lookahead.
+
+With a positive threshold, remote sources check the queue before receiving metadata, then reserve the actual packed GPU payload size before allocating the receive buffer. Admission counts both queued and reserved bytes (the compressed size when compression is used). Receives that do not fit wait in FIFO order without blocking UCX progress. One oversized payload can proceed when no other payload bytes are queued or reserved. The existing 32-page pause and 16-page resume thresholds still apply.
+
+This is a soft cap, not a GPU allocation limit. Intra-node pulls have no new receive allocation, and their payload sizes are not known before pulling; pulls already started can still push the queue over the threshold. Metadata, sender buffers, and data already dequeued for decode or consumption are not counted. `ucxExchangeClient.receiveQueuePeakBytes` still reports peak **queued** packed bytes, and `ucxExchangeClient.receiveStalls` counts stalls on either the page or byte threshold, including waits after receiving metadata.
+
 ## Prerequisites
 
 The UCX exchange needs a system UCX built with CUDA support. On CentOS, `VELOX_ENABLE_CUDF=ON scripts/setup-centos-adapters.sh` installs UCX after CUDA, together with the other adapter dependencies. To install only CUDA and UCX, run `scripts/setup-centos-adapters.sh install_cuda install_ucx`.

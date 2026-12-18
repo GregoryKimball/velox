@@ -15,18 +15,18 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchangeClient.h"
 
-#include "velox/common/base/Counters.h"
-#include "velox/common/base/StatsReporter.h"
-
 namespace facebook::velox::ucx_exchange {
 
 UcxExchangeClient::UcxExchangeClient(
     std::string taskId,
     int destination,
-    int32_t numberOfConsumers)
+    int32_t numberOfConsumers,
+    int64_t receiveQueueBytes)
     : taskId_{std::move(taskId)},
       maxQueuedColumns_(kDefaultMaxQueuedColumns),
-      queue_(std::make_shared<UcxExchangeQueue>(numberOfConsumers)) {
+      queue_(std::make_shared<UcxExchangeQueue>(
+          numberOfConsumers,
+          receiveQueueBytes)) {
   VELOX_CHECK_GE(
       destination, 0, "Exchange client destination must not be negative");
 }
@@ -88,9 +88,12 @@ void UcxExchangeClient::close() {
 }
 
 folly::F14FastMap<std::string, RuntimeMetric> UcxExchangeClient::stats() const {
-  // TODO: Implement stats collection.
-  folly::F14FastMap<std::string, RuntimeMetric> stats;
-  return stats;
+  std::lock_guard<std::mutex> l(queue_->mutex());
+  return {
+      {"ucxExchangeClient.receiveQueuePeakBytes",
+       RuntimeMetric(queue_->peakBytes(), RuntimeCounter::Unit::kBytes)},
+      {"ucxExchangeClient.receiveStalls",
+       RuntimeMetric(queue_->receiveStallsLocked())}};
 }
 
 PackedTableWithStreamPtr
@@ -150,18 +153,22 @@ UcxExchangeClient::next(int consumerId, bool* atEnd, ContinueFuture* future) {
       }
     }
 
-    // Collect sources that need resuming while holding the lock.
-    // We call resumeFromBackpressure() outside the lock to avoid a
-    // lock-ordering hazard: it acquires WorkQueue::mutex_ via
-    // addToWorkQueue(), and holding queue_->mutex_ here would impose
-    // queue_->mutex_ → WorkQueue::mutex_ ordering.
-    if (data != nullptr &&
-        queue_->size() <= UcxExchangeSource::kBackpressureLowWaterMark) {
-      sourcesToResume.assign(sources_.begin(), sources_.end());
+    // Decide and claim wakeups under the same lock used to go dormant.
+    // Schedule the claimed sources outside the lock (WorkQueue has its own
+    // mutex).
+    if (data != nullptr && !queue_->shouldPauseReceiveLocked(/*paused=*/true)) {
+      for (auto& source : sources_) {
+        if (source->clearBackpressureLocked()) {
+          sourcesToResume.push_back(source);
+        }
+      }
     }
   }
 
   // Outside of lock: resume backpressured sources and fulfill stale promise.
+  if (data && queue_->hasReceiveBudget()) {
+    queue_->notifyReceiveWaiter();
+  }
   for (auto& source : sourcesToResume) {
     source->resumeFromBackpressure();
   }
