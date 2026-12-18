@@ -294,6 +294,37 @@ TEST_F(TopNTest, numericTopNSynchronization) {
               topN));
 }
 
+TEST_F(TopNTest, resortBatchesWithNullableStringKeys) {
+  constexpr vector_size_t batchSize = 128;
+  std::vector<RowVectorPtr> vectors;
+  for (int32_t batch = 0; batch < 16; ++batch) {
+    auto last = makeFlatVector<StringView>(
+        batchSize,
+        [](vector_size_t row) {
+          return StringView::makeInline(std::to_string(row % 9));
+        },
+        [batch](vector_size_t row) { return batch % 2 == 0 && row % 3 == 0; });
+    auto first = makeFlatVector<StringView>(batchSize, [](vector_size_t row) {
+      return StringView::makeInline(std::to_string(row % 11));
+    });
+    auto sales = makeFlatVector<int64_t>(batchSize, [batch](vector_size_t row) {
+      return batch * batchSize + row;
+    });
+    vectors.push_back(makeRowVector({last, first, sales}));
+  }
+  createDuckDbTable(vectors);
+  const auto plan = PlanBuilder()
+                        .values(vectors)
+                        .topN({"c0 NULLS FIRST", "c1", "c2"}, 100, false)
+                        .planNode();
+  AssertQueryBuilder(plan, duckDbQueryRunner_)
+      .config(cudf_velox::CudfFromVelox::kGpuBatchSizeRows, batchSize)
+      .config(cudf_velox::CudfConfig::kCudfTopNBatchSize, 5)
+      .config(cudf_velox::CudfConfig::kCudfTopNResortCandidates, true)
+      .assertResults(
+          "SELECT c0, c1, c2 FROM tmp ORDER BY c0 NULLS FIRST, c1, c2 LIMIT 100");
+}
+
 TEST_F(TopNTest, empty) {
   vector_size_t batchSize = 1'000;
   std::vector<RowVectorPtr> vectors;

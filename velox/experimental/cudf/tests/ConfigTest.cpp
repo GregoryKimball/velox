@@ -71,6 +71,13 @@ TEST(ConfigTest, finalGroupbyHostSpill) {
       "cudf.final_groupby_spill_host_limit_bytes must be an integer >= 1");
 }
 
+TEST(ConfigTest, topNTraceNode) {
+  CudfConfig config;
+  EXPECT_TRUE(config.topNTraceNodeId.empty());
+  config.initialize({{CudfConfig::kCudfTopNTraceNodeId, "7778"}});
+  EXPECT_EQ(config.topNTraceNodeId, "7778");
+}
+
 TEST(ConfigTest, windowRankOutputBatchRows) {
   CudfConfig config;
   EXPECT_EQ(config.windowRankOutputBatchRows, 0);
