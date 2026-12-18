@@ -56,6 +56,12 @@ struct CudfConfig {
       "cudf.dynamic_filter_enabled"};
   static constexpr const char* kCudfDynamicFilterMaxDistinctKeys{
       "cudf.dynamic_filter_max_distinct_keys"};
+  static constexpr const char* kCudfJoinOutputBatchBytes{
+      "cudf.join_output_batch_bytes"};
+  static constexpr const char* kCudfJoinOutputBatchRows{
+      "cudf.join_output_batch_rows"};
+  static constexpr const char* kCudfJoinMaxPairsPerBatch{
+      "cudf.join_max_pairs_per_batch"};
   static constexpr const char* kCudfConcatOptimizationEnabled{
       "cudf.concat_optimization_enabled"};
   static constexpr const char* kCudfStreamingGroupbyEnabled{
@@ -97,6 +103,12 @@ struct CudfConfig {
 
   /// Default maximum number of distinct non-null keys in an exact filter.
   int32_t dynamicFilterMaxDistinctKeys{10'000};
+
+  /// Enable bounded inner hash join output with this per-gather payload
+  /// budget. Zero leaves the eager path in place.
+  int64_t joinOutputBatchBytes{0};
+  int32_t joinOutputBatchRows{1'000'000};
+  int32_t joinMaxPairsPerBatch{16'777'216};
 
   /// Enable debug printing.
   bool debugEnabled{false};

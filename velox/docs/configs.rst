@@ -1732,6 +1732,27 @@ Note: These configurations are experimental and subject to change.
      - Maximum number of distinct non-null build keys in an exact filter.
        Larger sets fall back to pruning-only min/max bounds. Set to zero to
        use bounds only. Each query can override the process default.
+   * - cudf.join_output_batch_bytes
+     - integer
+     - 0
+     - Enable bounded gathers in cuDF inner hash joins. The budget applies
+       to one gather's logical payload (fixed-width data and worst-case
+       string widths), not GPU scratch space, resident inputs, or retained
+       output. A single row may exceed the budget. Only fixed-width and string
+       gathers use this path; zero keeps the eager path. Each query can
+       override the process default.
+   * - cudf.join_output_batch_rows
+     - integer
+     - 1000000
+     - Maximum rows per gather when ``cudf.join_output_batch_bytes`` is
+       enabled. Must be positive. Each query can override the process default.
+   * - cudf.join_max_pairs_per_batch
+     - integer
+     - 16777216
+     - Maximum index pairs per build-table probe range when
+       ``cudf.join_output_batch_bytes`` is enabled. Must be positive. A single
+       probe row can exceed this pair budget; its output gathers are still
+       chunked. Each query can override the process default.
    * - cudf.memory_resource
      - string
      - async
